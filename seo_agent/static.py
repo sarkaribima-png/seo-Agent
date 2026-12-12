@@ -1,5 +1,5 @@
 """Plain HTML sites over FTP / FTPS / SFTP. Same methods as the WordPress client, so every agent feature works the same way.
-Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
+Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page), host_aliases (comma list of other domain names the sitemap may use, e.g. an old domain), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
 Every change keeps a backup under <root>/.sab/ and marks its edit with <!--sab:ID--> comments, so rollback removes exactly that edit."""
 import os, re, io, json, time, html, zlib, posixpath, datetime as dt
 from urllib.parse import urlparse, urljoin
@@ -46,15 +46,26 @@ class Remote:
             with self._sftp.open(path, "wb") as f: f.write(data)
         else: self.c.storbinary("STOR " + path, io.BytesIO(data))
     def listdir(self, d):
+        """[(name, is_dir)]. Tries MLSD, then plain LIST (many shared hosts do not support MLSD). On failure returns [] and keeps the reason in self.last_error."""
+        self.last_error = None
         try:
             if self._sftp:
                 import stat
                 return [(a.filename, stat.S_ISDIR(a.st_mode)) for a in self._sftp.listdir_attr(d)]
             out = []
-            for n, f in self.c.mlsd(d, facts=["type"]):
-                if f.get("type") in ("file", "dir"): out.append((n, f["type"] == "dir"))
-            return out
-        except Exception: return []
+            try:
+                for n, f in self.c.mlsd(d, facts=["type"]):
+                    if f.get("type") in ("file", "dir"): out.append((n, f["type"] == "dir"))
+                return out
+            except Exception as e1:
+                self.last_error = f"MLSD failed: {str(e1)[:80]}"
+                lines = []; self.c.retrlines("LIST " + d, lines.append)
+                for ln in lines:
+                    parts = ln.split(None, 8)
+                    if len(parts) >= 9 and parts[8] not in (".", ".."): out.append((parts[8], ln.startswith("d")))
+                self.last_error = None; return out
+        except Exception as e:
+            self.last_error = (self.last_error + "; " if self.last_error else "") + f"LIST failed: {str(e)[:80]}"; return []
     def close(self):
         try: (self._sftp.close() if self._sftp else self.c.quit())
         except Exception: pass
@@ -225,6 +236,7 @@ class Static(WP):
         rt = site.get("ftp_root")   # "" or "/" means the FTP user is already inside the web root
         self.root = "/" + ("public_html" if rt is None else rt).strip("/").strip("."); self.r = Remote(site.get("ftp_protocol") or "ftp", h, u, pw, site.get("ftp_port")); self._on = False
         self.urls = {}; self.blog = (site.get("blog_path") or "blog").strip("/")
+        self.aliases = {re.sub(r"^www\.", "", a.strip().lower()) for a in re.split(r"[,\s]+", site.get("host_aliases") or "") if a.strip()}
         self.layout = "file" if site.get("post_layout") == "file" else "dir"; self.ext = re.sub(r"[^a-z0-9]", "", (site.get("post_ext") or "html").lower()) or "html"
     def _rem(self):
         if not self._on: self.r.connect(); self._on = True
@@ -244,7 +256,13 @@ class Static(WP):
         raise RuntimeError(f"Could not find the file for {url} under {self.root} on the server (check the web-root folder).")
     def _url_of(self, pid):
         if pid not in self.urls: self.all_ids()
-        if pid not in self.urls: raise RuntimeError("page id not found in the site's sitemap; run an audit first")
+        if pid not in self.urls:   # not in the sitemap (or the sitemap lists another domain): look at the files on the server itself
+            walked = self._walk()
+            for u in walked: self._reg(u)
+            if pid not in self.urls:
+                why = getattr(self._rem(), "last_error", None)
+                raise RuntimeError(f"page not found in the site's sitemap, and not among the {len(walked)} page file(s) found on the server under {self.root}. "
+                                   + (("Could not list the FTP folder (" + why + ")." if why else "The FTP folder has no pages: check the site setting ftp_root.") if not walked else "Check that the page file exists there."))
         return self.urls[pid]
     @staticmethod
     def _dec(b):
@@ -280,7 +298,10 @@ class Static(WP):
             for loc in re.findall(r"<loc>\s*(.*?)\s*</loc>", x, re.S):
                 loc = html.unescape(loc)
                 if loc.endswith(".xml"): queue.append(loc)
-                elif urlparse(loc).netloc.lower().replace("www.", "") == self.host.replace("www.", "") and not re.search(r"\.(jpg|jpeg|png|webp|gif|pdf|svg)$", loc, re.I): out.append(loc)
+                elif re.search(r"\.(jpg|jpeg|png|webp|gif|pdf|svg)$", loc, re.I): continue
+                elif urlparse(loc).netloc.lower().replace("www.", "") == self.host.replace("www.", ""): out.append(loc)
+                elif urlparse(loc).netloc.lower().replace("www.", "") in self.aliases:   # sitemap still lists an old / alias domain: same files, so map the path onto this site
+                    u = urlparse(loc); out.append(self.base + u.path + (("?" + u.query) if u.query else ""))
         if not out: out = self._walk()
         return [self._reg(u) for u in dict.fromkeys(out)]
     def _walk(self, d=None, depth=0):
