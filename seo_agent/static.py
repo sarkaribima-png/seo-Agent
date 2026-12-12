@@ -1,5 +1,5 @@
 """Plain HTML sites over FTP / FTPS / SFTP. Same methods as the WordPress client, so every agent feature works the same way.
-Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page; start it with / when it is outside the blog folder, e.g. /blog.html), host_aliases (comma list of other domain names the sitemap may use, e.g. an old domain), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
+Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page; start it with / when it is outside the blog folder, e.g. /blog.html), host_aliases (comma list of other domain names the sitemap may use, e.g. an old domain), card_html (the blog-list card in the site's own design), default_image, default_category, template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
 Every change keeps a backup under <root>/.sab/ and marks its edit with <!--sab:ID--> comments, so rollback removes exactly that edit."""
 import os, re, io, json, time, html, zlib, posixpath, datetime as dt
 from urllib.parse import urlparse, urljoin
@@ -405,6 +405,25 @@ class Static(WP):
             f = posixpath.normpath(posixpath.join(self.root, n.lstrip("/"))) if n.startswith("/") else posixpath.join(self.root, self.blog, n); b = r.read(f)
             if b is not None: return f, b
         return None, None
+    def _card(self, p, url):
+        """HTML of the blog-list card for a post. Site column card_html (placeholders {url} {title} {desc} {img} {date} {read} {cat}) matches the site's own card design; default is a plain card."""
+        imgs = p.get("images") or []; img = imgs[0]["url"] if imgs else (self.site.get("default_image") or "")
+        words = len(re.sub(r"<[^>]+>", " ", p.get("html") or "").split()); d = (p.get("published_at") or dt.datetime.now(dt.timezone.utc).isoformat())[:10]
+        try: date = dt.date.fromisoformat(d).strftime("%d %b %Y")
+        except ValueError: date = d
+        vals = {"{url}": _esc(url), "{title}": _esc(p["title"]), "{desc}": _esc(p.get("meta_description") or ""), "{img}": _esc(img), "{date}": date,
+                "{read}": f"{max(1, round(words / 200))} min read", "{cat}": _esc(p.get("category") or self.site.get("default_category") or "Guide")}
+        tpl = self.site.get("card_html") or '<article class="sab-card"><h3><a href="{url}">{title}</a></h3><p>{desc}</p></article>'
+        for k, v in vals.items(): tpl = tpl.replace(k, v)
+        return re.sub(r'<img\b[^>]*\bsrc=""[^>]*>', "", tpl)
+    @staticmethod
+    def _drop_placeholder(t, title):
+        """Remove a placeholder card (<article ... data-sab-placeholder ...>) whose heading is this post's title, so the real card replaces it."""
+        want = re.sub(r"\W+", " ", html.unescape(title)).strip().lower()
+        def f(m):
+            h = re.search(r"<h3[^>]*>(.*?)</h3>", m.group(0), re.S | re.I)
+            return "" if h and re.sub(r"\W+", " ", html.unescape(re.sub(r"<[^>]+>", "", h.group(1)))).strip().lower() == want else m.group(0)
+        return re.sub(r"<article\b[^>]*data-sab-placeholder[^>]*>.*?</article>\s*", f, t, flags=re.S | re.I)
     def publish_post(self, p):
         """Upload the finished page, add it to sitemap.xml and the blog index. Returns (url, notes)."""
         r = self._rem(); notes = []; url, path = self.post_target(p["slug"])
@@ -422,7 +441,7 @@ class Static(WP):
         else:
             t, enc = self._dec(b)
             if "<!--SAB-POSTS-->" in t and url not in t:
-                card = f'<!--SAB-POSTS-->\n<article class="sab-card"><h3><a href="{_esc(url)}">{_esc(p["title"])}</a></h3><p>{_esc(p.get("meta_description") or "")}</p></article>'
-                r.write(ix, t.replace("<!--SAB-POSTS-->", card, 1).encode(enc, "replace"))
+                t = self._drop_placeholder(t, p["title"])
+                r.write(ix, t.replace("<!--SAB-POSTS-->", "<!--SAB-POSTS-->\n" + self._card(p, url), 1).encode(enc, "replace"))
             elif "<!--SAB-POSTS-->" not in t: notes.append("blog index not updated: put <!--SAB-POSTS--> in the blog index page where the list should start")
         return url, notes
