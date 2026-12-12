@@ -1,5 +1,5 @@
 """Plain HTML sites over FTP / FTPS / SFTP. Same methods as the WordPress client, so every agent feature works the same way.
-Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page), host_aliases (comma list of other domain names the sitemap may use, e.g. an old domain), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
+Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page; start it with / when it is outside the blog folder, e.g. /blog.html), host_aliases (comma list of other domain names the sitemap may use, e.g. an old domain), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
 Every change keeps a backup under <root>/.sab/ and marks its edit with <!--sab:ID--> comments, so rollback removes exactly that edit."""
 import os, re, io, json, time, html, zlib, posixpath, datetime as dt
 from urllib.parse import urlparse, urljoin
@@ -399,9 +399,10 @@ class Static(WP):
         return f"{self.base}/{self.blog}/{slug}/", posixpath.join(self.root, self.blog, slug, f"index.{self.ext}")
     def _blog_index(self):
         """(path, bytes) of the blog list page: site column blog_index, else index.html / index.php / index.htm in the blog folder; (None, None) if none."""
-        r = self._rem()
-        for n in ([self.site["blog_index"]] if self.site.get("blog_index") else ["index.html", "index.php", "index.htm"]):
-            f = posixpath.join(self.root, self.blog, n); b = r.read(f)
+        r = self._rem(); bi = self.site.get("blog_index")
+        for n in ([bi] if bi else ["index.html", "index.php", "index.htm"]):
+            # a name starting with "/" is relative to the web root (e.g. "/blog.html"); otherwise it is inside the blog folder
+            f = posixpath.normpath(posixpath.join(self.root, n.lstrip("/"))) if n.startswith("/") else posixpath.join(self.root, self.blog, n); b = r.read(f)
             if b is not None: return f, b
         return None, None
     def publish_post(self, p):
