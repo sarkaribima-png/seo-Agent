@@ -129,3 +129,26 @@ def test_listdir_reports_why_it_failed():
         def retrlines(self, cmd, cb): raise Exception("550 no such dir")
     r = static.Remote("ftp", "h", "u", "p"); r.c = C()
     assert r.listdir("/x") == [] and "LIST failed" in r.last_error
+
+
+def test_blog_index_at_web_root_and_flat_html_posts(monkeypatch):
+    page = "<html><head><title>T</title></head><body><main><h1>About</h1><p>x</p></main></body></html>"
+    s = mk(monkeypatch, {"about.html": page.encode(), "blog.html": b"<html><body><h1>Blog</h1><!--SAB-POSTS--></body></html>", "sitemap.xml": SITEMAP.encode()},
+           template_url="https://x.in/about.html", post_layout="file", post_ext="html", blog_index="/blog.html")
+    url, notes = s.publish_post(POST)
+    assert url == "https://x.in/blog/my-post.html" and notes == []
+    assert "Body text" in s.r.f["/blog/my-post.html"].decode() and f'rel="canonical" href="{url}"' in s.r.f["/blog/my-post.html"].decode()
+    assert url in s.r.f["/blog.html"].decode()
+
+
+def test_custom_card_and_placeholder_replaced(monkeypatch):
+    page = "<html><head><title>T</title></head><body><main><h1>About</h1></main></body></html>"
+    idx = ('<div class="blog-grid"><!--SAB-POSTS--><article class="blog-card" data-sab-placeholder><h3>My &amp; post!</h3></article>'
+           '<article class="blog-card"><h3>Other</h3></article></div>')
+    card = '<article class="blog-card"><a class="blog-img" href="{url}"><img src="{img}"></a><h3><a href="{url}">{title}</a></h3><p>{desc}</p><span>{date} {read} {cat}</span><a class="blog-more" href="{url}">Read more</a></article>'
+    s = mk(monkeypatch, {"about.html": page.encode(), "blog.html": idx.encode()}, template_url="https://x.in/about.html", post_layout="file", blog_index="/blog.html",
+           card_html=card, default_category="Guides")
+    url, _ = s.publish_post({**POST, "title": "My & post!", "published_at": "2026-12-13T05:00:00+00:00", "html": "<p>" + "word " * 400 + "</p>"})
+    out = s.r.f["/blog.html"].decode()
+    assert out.count('href="https://x.in/blog/my-post.html"') == 3 and "Read more" in out and "13 Dec 2026 2 min read Guides" in out
+    assert "data-sab-placeholder" not in out and "<h3>Other</h3>" in out and "<img" not in out      # no image given: empty <img src=""> is dropped
