@@ -1,5 +1,5 @@
 """Plain HTML sites over FTP / FTPS / SFTP. Same methods as the WordPress client, so every agent feature works the same way.
-Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url.
+Secrets (GitHub): <PREFIX>_FTP_HOST, <PREFIX>_FTP_USER, <PREFIX>_FTP_PASSWORD.  Site columns: ftp_protocol, ftp_port, ftp_root, blog_path, template_url, and for PHP / other blog layouts post_layout ('dir' = blog/<slug>/index.<ext>, 'file' = blog/<slug>.<ext>), post_ext ('html' or 'php'), blog_index (file name of the blog list page), template_mode ('source' = copy the template file as it is, 'rendered' = copy what the browser gets, use it when the template is a PHP page built from include files).
 Every change keeps a backup under <root>/.sab/ and marks its edit with <!--sab:ID--> comments, so rollback removes exactly that edit."""
 import os, re, io, json, time, html, zlib, posixpath, datetime as dt
 from urllib.parse import urlparse, urljoin
@@ -225,6 +225,7 @@ class Static(WP):
         rt = site.get("ftp_root")   # "" or "/" means the FTP user is already inside the web root
         self.root = "/" + ("public_html" if rt is None else rt).strip("/").strip("."); self.r = Remote(site.get("ftp_protocol") or "ftp", h, u, pw, site.get("ftp_port")); self._on = False
         self.urls = {}; self.blog = (site.get("blog_path") or "blog").strip("/")
+        self.layout = "file" if site.get("post_layout") == "file" else "dir"; self.ext = re.sub(r"[^a-z0-9]", "", (site.get("post_ext") or "html").lower()) or "html"
     def _rem(self):
         if not self._on: self.r.connect(); self._on = True
         return self.r
@@ -344,7 +345,9 @@ class Static(WP):
         if not url:
             self.all_ids(); c = [u for u in self.urls.values() if f"/{self.blog}/" in u and u.rstrip("/").split("/")[-1] != self.blog]
             url = c[0] if c else self.base + "/"
-        f, b = self._file(url); h = self._dec(b)[0]
+        if self.site.get("template_mode") == "rendered":   # PHP pages built from include files: take what the browser gets
+            r = requests.get(url, timeout=30, headers=UA); r.raise_for_status(); h = r.text
+        else: f, b = self._file(url); h = self._dec(b)[0]
         return url, re.sub(r"<!--sab:(\d+)-->.*?<!--/sab:\1-->", "", h, flags=re.S)
     def build_post_page(self, p, url):
         turl, h = self._template()
@@ -369,10 +372,21 @@ class Static(WP):
         if imgs: h = re.sub(r'(<meta\b[^>]*property=["\']og:image["\'][^>]*content=)(["\']).*?\2', lambda m: f'{m.group(1)}"{_esc(imgs[0]["url"])}"', h, flags=re.I)
         ld = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": p["title"][:110], "datePublished": date, "mainEntityOfPage": url, **({"image": imgs[0]["url"]} if imgs else {})}
         return h.replace("</head>", '<script type="application/ld+json">' + json.dumps(ld, ensure_ascii=False) + "</script>\n</head>", 1)
+    def post_target(self, slug):
+        """(public URL, file path under the web root) of a post, following post_layout and post_ext."""
+        if self.layout == "file": return f"{self.base}/{self.blog}/{slug}.{self.ext}", posixpath.join(self.root, self.blog, f"{slug}.{self.ext}")
+        return f"{self.base}/{self.blog}/{slug}/", posixpath.join(self.root, self.blog, slug, f"index.{self.ext}")
+    def _blog_index(self):
+        """(path, bytes) of the blog list page: site column blog_index, else index.html / index.php / index.htm in the blog folder; (None, None) if none."""
+        r = self._rem()
+        for n in ([self.site["blog_index"]] if self.site.get("blog_index") else ["index.html", "index.php", "index.htm"]):
+            f = posixpath.join(self.root, self.blog, n); b = r.read(f)
+            if b is not None: return f, b
+        return None, None
     def publish_post(self, p):
         """Upload the finished page, add it to sitemap.xml and the blog index. Returns (url, notes)."""
-        r = self._rem(); url = f"{self.base}/{self.blog}/{p['slug']}/"; notes = []
-        r.write(posixpath.join(self.root, self.blog, p["slug"], "index.html"), self.build_post_page(p, url).encode("utf-8"))
+        r = self._rem(); notes = []; url, path = self.post_target(p["slug"])
+        r.write(path, self.build_post_page(p, url).encode("utf-8"))
         sm = r.read(posixpath.join(self.root, "sitemap.xml"))
         if sm is not None:
             t = sm.decode("utf-8", "replace")
@@ -381,7 +395,7 @@ class Static(WP):
                 r.write(posixpath.join(self.root, "sitemap.xml"), t.replace("</urlset>", f"  <url><loc>{url}</loc><lastmod>{dt.date.today()}</lastmod></url>\n</urlset>", 1).encode("utf-8"))
             else: notes.append("sitemap.xml is an index file, so the post was not added to it")
         else: notes.append("no sitemap.xml found")
-        ix = posixpath.join(self.root, self.blog, "index.html"); b = r.read(ix)
+        ix, b = self._blog_index()
         if b is None: notes.append("no blog index page found")
         else:
             t, enc = self._dec(b)
