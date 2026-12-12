@@ -71,3 +71,61 @@ def test_explicit_blog_index_and_missing_index(monkeypatch):
     assert url == "https://x.in/blog/my-post.html" and url in s.r.f["/blog/list.php"].decode() and b"my-post" not in s.r.f["/blog/index.html"]
     s3 = mk(monkeypatch, {"blog/first.html": TEMPLATE_PHP.encode()}, template_url="https://x.in/blog/first.html")
     assert "no blog index page found" in s3.publish_post(POST)[1]
+
+
+# ---- sitemap lists an old domain / page missing from sitemap ----
+def _sm(hosts_paths):
+    return ('<?xml version="1.0"?><urlset>' + "".join(f"<url><loc>{u}</loc></url>" for u in hosts_paths) + "</urlset>")
+
+
+class _Resp:
+    def __init__(self, t): self.text = t
+    def raise_for_status(self): pass
+
+
+class _WalkRemote(FakeRemote):
+    def listdir(self, d):
+        d = d.rstrip("/") or "/"; names = {}
+        for k in self.f:
+            if k.startswith(d + "/") if d != "/" else True:
+                rest = k[len(d):].lstrip("/").split("/")
+                names[rest[0]] = len(rest) > 1
+        return list(names.items())
+
+
+def test_alias_domain_in_sitemap_maps_to_this_site(monkeypatch):
+    monkeypatch.setattr(static.requests, "get", lambda url, **k: _Resp(_sm(["https://drashishkhare.com/contact.html", "https://drashishkhare.com/"])))
+    s = mk(monkeypatch, {"contact.html": b"<html><head><title>T</title></head><body>x</body></html>"}, wp_base="https://shop.in", host_aliases="drashishkhare.com")
+    ids = s.all_ids(); pid = s.pid("https://shop.in/contact.html")
+    assert pid in ids and s.urls[pid] == "https://shop.in/contact.html"
+
+
+def test_other_domain_without_alias_is_still_ignored_but_walk_finds_the_file(monkeypatch):
+    monkeypatch.setattr(static.requests, "get", lambda url, **k: _Resp(_sm(["https://old.com/contact.html"])))
+    s = mk(monkeypatch, {"contact.html": b"<html><head><title>T</title></head><body>x</body></html>"}, wp_base="https://shop.in")
+    s.r = _WalkRemote(s.r.f)
+    assert s.all_ids() == [s.pid("https://shop.in/contact.html")]   # nothing usable in the sitemap: the folder walk finds the file
+    pid = s.pid("https://shop.in/contact.html"); assert s._url_of(pid) == "https://shop.in/contact.html"
+
+
+def test_clear_error_when_ftp_folder_is_wrong(monkeypatch):
+    monkeypatch.setattr(static.requests, "get", lambda url, **k: _Resp(_sm([])))
+    s = mk(monkeypatch, {"elsewhere/readme.txt": b"x"}, wp_base="https://shop.in"); s.r = _WalkRemote(s.r.f)
+    with pytest.raises(RuntimeError, match="ftp_root"): s._url_of(s.pid("https://shop.in/contact.html"))
+
+
+def test_listdir_falls_back_to_LIST_when_mlsd_is_not_supported():
+    class C:
+        def mlsd(self, d, facts=None): raise Exception("500 unknown command")
+        def retrlines(self, cmd, cb):
+            for l in ("drwxr-xr-x 2 u g 4096 Dec 1 10:00 blog", "-rw-r--r-- 1 u g 120 Dec 1 10:00 contact.html", "drwxr-xr-x 2 u g 4096 Dec 1 10:00 ."): cb(l)
+    r = static.Remote("ftp", "h", "u", "p"); r.c = C()
+    assert sorted(r.listdir("/")) == [("blog", True), ("contact.html", False)] and r.last_error is None
+
+
+def test_listdir_reports_why_it_failed():
+    class C:
+        def mlsd(self, d, facts=None): raise Exception("550 no such dir")
+        def retrlines(self, cmd, cb): raise Exception("550 no such dir")
+    r = static.Remote("ftp", "h", "u", "p"); r.c = C()
+    assert r.listdir("/x") == [] and "LIST failed" in r.last_error
