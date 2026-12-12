@@ -1,0 +1,73 @@
+"""PHP / file-style blog layouts for the FTP adapter (static.py). Uses an in-memory fake server: no network."""
+import re, pytest
+from seo_agent import static
+
+
+class FakeRemote:
+    def __init__(self, files): self.f = dict(files)
+    def connect(self): return self
+    def read(self, p): return self.f.get(p)
+    def write(self, p, b): self.f[p] = b
+    def listdir(self, d): return []
+
+
+TEMPLATE_PHP = ('<?php include "inc/head.php"; ?><html><head><title>Old</title><meta name="description" content="old"></head><body>'
+                '<?php include "inc/menu.php"; ?><main><h1>First</h1><p>old text</p></main><footer>F</footer></body></html>')
+RENDERED = '<html><head><title>Rendered</title></head><body><nav>Menu</nav><main><p>old</p></main><footer>F</footer></body></html>'
+INDEX = "<html><body><h1>Blog</h1><!--SAB-POSTS--><article>older</article></body></html>"
+SITEMAP = '<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>'
+POST = {"slug": "my-post", "title": "My post", "html": "<p>Body text</p>", "meta_description": "A short meta.", "meta_title": "My post title", "images": []}
+
+
+def mk(monkeypatch, files, **cfg):
+    for k in ("HOST", "USER", "PASSWORD"): monkeypatch.setenv("TST_FTP_" + k, "x")
+    site = {"id": "tst", "wp_base": "https://x.in", "secrets_prefix": "TST", "ftp_root": "", **cfg}
+    s = static.Static(site); s.r = FakeRemote({"/" + k.lstrip("/"): v for k, v in files.items()}); return s
+
+
+def test_default_layout_unchanged(monkeypatch):
+    s = mk(monkeypatch, {"blog/first/index.html": TEMPLATE_PHP.encode(), "blog/index.html": INDEX.encode(), "sitemap.xml": SITEMAP.encode()}, template_url="https://x.in/blog/first/")
+    url, notes = s.publish_post(POST)
+    assert url == "https://x.in/blog/my-post/" and notes == []
+    assert "Body text" in s.r.f["/blog/my-post/index.html"].decode()
+    assert url in s.r.f["/blog/index.html"].decode() and url in s.r.f["/sitemap.xml"].decode()
+
+
+def test_php_file_layout_source_mode(monkeypatch):
+    s = mk(monkeypatch, {"blog/first.php": TEMPLATE_PHP.encode(), "blog/index.php": INDEX.encode(), "sitemap.xml": SITEMAP.encode()},
+           template_url="https://x.in/blog/first.php", post_layout="file", post_ext="php")
+    url, notes = s.publish_post(POST)
+    assert url == "https://x.in/blog/my-post.php" and notes == []
+    out = s.r.f["/blog/my-post.php"].decode()
+    assert 'include "inc/head.php"' in out and 'include "inc/menu.php"' in out          # PHP includes of the template are kept
+    assert "Body text" in out and "old text" not in out and f'rel="canonical" href="{url}"' in out
+    assert "<title>My post title</title>" in out
+    assert url in s.r.f["/blog/index.php"].decode() and url in s.r.f["/sitemap.xml"].decode()
+
+
+def test_rendered_mode_gives_plain_html_without_php(monkeypatch):
+    class R:
+        text = RENDERED
+        def raise_for_status(self): pass
+    monkeypatch.setattr(static.requests, "get", lambda *a, **k: R())
+    s = mk(monkeypatch, {"blog/index.php": INDEX.encode(), "sitemap.xml": SITEMAP.encode()}, template_url="https://x.in/blog/first.php", template_mode="rendered", post_layout="file", post_ext="php")
+    url, _ = s.publish_post(POST)
+    out = s.r.f["/blog/my-post.php"].decode()
+    assert "<?php" not in out and "<nav>Menu</nav>" in out and "Body text" in out and "old</p>" not in out
+
+
+def test_no_duplicate_card_and_missing_marker_note(monkeypatch):
+    files = {"blog/first.php": TEMPLATE_PHP.encode(), "blog/index.php": INDEX.encode(), "sitemap.xml": SITEMAP.encode()}
+    s = mk(monkeypatch, files, template_url="https://x.in/blog/first.php", post_layout="file", post_ext="php")
+    s.publish_post(POST); s.publish_post(POST)
+    assert s.r.f["/blog/index.php"].decode().count("my-post.php") == 1 and s.r.f["/sitemap.xml"].decode().count("my-post.php") == 1
+    s2 = mk(monkeypatch, {**files, "blog/index.php": b"<html><body>no marker</body></html>"}, template_url="https://x.in/blog/first.php", post_layout="file", post_ext="php")
+    assert any("SAB-POSTS" in n for n in s2.publish_post(POST)[1])
+
+
+def test_explicit_blog_index_and_missing_index(monkeypatch):
+    s = mk(monkeypatch, {"blog/first.html": TEMPLATE_PHP.encode(), "blog/list.php": INDEX.encode(), "blog/index.html": b"<!--SAB-POSTS-->"}, template_url="https://x.in/blog/first.html", blog_index="list.php", post_layout="file")
+    url, _ = s.publish_post(POST)
+    assert url == "https://x.in/blog/my-post.html" and url in s.r.f["/blog/list.php"].decode() and b"my-post" not in s.r.f["/blog/index.html"]
+    s3 = mk(monkeypatch, {"blog/first.html": TEMPLATE_PHP.encode()}, template_url="https://x.in/blog/first.html")
+    assert "no blog index page found" in s3.publish_post(POST)[1]
