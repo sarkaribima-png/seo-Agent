@@ -1,0 +1,682 @@
+{
+ "ahrefs_organic_keywords.csv": {
+  "competitor": "example-clinic.com",
+  "duplicates": 0,
+  "kind": "keywords",
+  "mapping": {
+   "branded": "Branded",
+   "commercial": "Commercial",
+   "cpc": "CPC",
+   "difficulty": "KD",
+   "informational": "Informational",
+   "keyword": "Keyword",
+   "position": "Current position",
+   "serp_features": "SERP features",
+   "traffic": "Current organic traffic",
+   "transactional": "Transactional",
+   "url": "Current URL",
+   "volume": "Volume"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "example-clinic.com",
+    "competitor_domain": "example-clinic.com",
+    "cpc": 1.2,
+    "difficulty": 32,
+    "informational": true,
+    "kd": 32,
+    "keyword": "knee pain causes",
+    "position": 2,
+    "serp_features": "Featured snippet, People also ask",
+    "source_tool": "ahrefs",
+    "traffic": 900,
+    "transactional": false,
+    "url": "https://example-clinic.com/knee-pain-causes/",
+    "volume": 8100
+   },
+   {
+    "branded": true,
+    "commercial": true,
+    "competitor": "example-clinic.com",
+    "competitor_domain": "example-clinic.com",
+    "cpc": 0.5,
+    "difficulty": 5,
+    "informational": false,
+    "kd": 5,
+    "keyword": "example clinic knee",
+    "position": 1,
+    "serp_features": null,
+    "source_tool": "ahrefs",
+    "traffic": 200,
+    "transactional": false,
+    "url": "https://example-clinic.com/",
+    "volume": 300
+   },
+   {
+    "branded": false,
+    "commercial": true,
+    "competitor": "example-clinic.com",
+    "competitor_domain": "example-clinic.com",
+    "cpc": 3.4,
+    "difficulty": 44,
+    "informational": false,
+    "kd": 44,
+    "keyword": "best knee doctor",
+    "position": 7,
+    "serp_features": null,
+    "source_tool": "ahrefs",
+    "traffic": 120,
+    "transactional": false,
+    "url": "https://example-clinic.com/doctors/",
+    "volume": 1900
+   }
+  ],
+  "source_tool": "ahrefs",
+  "status": "done",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'example-clinic.com' from the page addresses in the file."
+  ]
+ },
+ "ahrefs_top_pages.csv": {
+  "competitor": "example-clinic.com",
+  "duplicates": 1,
+  "kind": "pages",
+  "mapping": {
+   "keywords_count": "Current # of keywords",
+   "page_type": "Page type",
+   "top_keyword": "Current top keyword",
+   "top_kw_position": "Current top keyword: Position",
+   "top_kw_volume": "Current top keyword: Volume",
+   "traffic": "Current traffic",
+   "url": "URL"
+  },
+  "reason": "1 rows skipped: 1 x '…' is not a web address (it has spaces). 1 repeated rows merged",
+  "rejected": [
+   {
+    "line": 5,
+    "reason": "'not a url' is not a web address (it has spaces)"
+   }
+  ],
+  "rows": [
+   {
+    "competitor": "example-clinic.com",
+    "competitor_domain": "example-clinic.com",
+    "keywords_count": 310,
+    "page_type": "Blog",
+    "source_tool": "ahrefs",
+    "top_keyword": "knee pain causes",
+    "top_kw_position": 2,
+    "top_kw_volume": 8100,
+    "traffic": 1250,
+    "url": "https://www.example-clinic.com/knee-pain-causes/"
+   },
+   {
+    "competitor": "example-clinic.com",
+    "competitor_domain": "example-clinic.com",
+    "keywords_count": 120,
+    "page_type": "Service",
+    "source_tool": "ahrefs",
+    "top_keyword": "acl surgery cost",
+    "top_kw_position": 3,
+    "top_kw_volume": 2400,
+    "traffic": 980,
+    "url": "https://www.example-clinic.com/acl-surgery-cost/"
+   }
+  ],
+  "source_tool": "ahrefs",
+  "status": "partial",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'example-clinic.com' from the page addresses in the file."
+  ]
+ },
+ "bad_all_rows_invalid.csv": {
+  "competitor": "",
+  "duplicates": 0,
+  "kind": "pages",
+  "mapping": {
+   "traffic": "Traffic",
+   "url": "URL"
+  },
+  "reason": "No usable rows. 'nothing' is not a web address",
+  "rejected": [
+   {
+    "line": 2,
+    "reason": "'nothing' is not a web address"
+   },
+   {
+    "line": 3,
+    "reason": "'also bad' is not a web address (it has spaces)"
+   }
+  ],
+  "rows": [],
+  "source_tool": "generic",
+  "status": "failed",
+  "warnings": []
+ },
+ "bad_cannot_tell_kind.csv": {
+  "error": "We could not tell if this is a top-pages or a top-keywords file. We saw: Foo, Bar, Baz. Choose the type yourself, or include a 'Keyword' or 'URL' column."
+ },
+ "bad_empty.csv": {
+  "error": "The file is empty. Export the report again and make sure it downloads completely."
+ },
+ "bad_headers_only.csv": {
+  "error": "The file has column names but no data rows. Export the report again and make sure it has results."
+ },
+ "bad_no_keyword_column.csv": {
+  "error": "Column for keyword not found — we saw: Search Volume, Difficulty, Foo. Rename your keyword column to 'Keyword' or export again with it included."
+ },
+ "bad_not_excel.xlsx": {
+  "error": "This file looks damaged or is not a real Excel file. Open it in Excel and save it again as .xlsx or .csv."
+ },
+ "generic_semicolon.csv": {
+  "competitor": "vein-example.com",
+  "duplicates": 0,
+  "kind": "keywords",
+  "mapping": {
+   "keyword": "Search phrase",
+   "position": "Rank",
+   "url": "Landing page",
+   "volume": "Monthly searches"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": true,
+    "competitor": "vein-example.com",
+    "competitor_domain": "vein-example.com",
+    "cpc": null,
+    "difficulty": null,
+    "informational": false,
+    "kd": null,
+    "keyword": "varicose vein treatment",
+    "position": 5,
+    "serp_features": null,
+    "source_tool": "generic",
+    "traffic": null,
+    "transactional": false,
+    "url": "https://vein-example.com/treatment",
+    "volume": 2400
+   },
+   {
+    "branded": false,
+    "commercial": true,
+    "competitor": "vein-example.com",
+    "competitor_domain": "vein-example.com",
+    "cpc": null,
+    "difficulty": null,
+    "informational": false,
+    "kd": null,
+    "keyword": "vein doctor near me",
+    "position": 12,
+    "serp_features": null,
+    "source_tool": "generic",
+    "traffic": null,
+    "transactional": false,
+    "url": "https://vein-example.com/vein-doctor/",
+    "volume": 1600
+   }
+  ],
+  "source_tool": "generic",
+  "status": "done",
+  "warnings": []
+ },
+ "gsc_pages.csv": {
+  "competitor": "example-hospital.com",
+  "duplicates": 0,
+  "kind": "pages",
+  "mapping": {
+   "traffic": "Clicks",
+   "url": "Top pages"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "competitor": "example-hospital.com",
+    "competitor_domain": "example-hospital.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "gsc",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 1020,
+    "url": "https://example-hospital.com/knee/"
+   },
+   {
+    "competitor": "example-hospital.com",
+    "competitor_domain": "example-hospital.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "gsc",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 800,
+    "url": "https://example-hospital.com/acl/"
+   }
+  ],
+  "source_tool": "gsc",
+  "status": "done",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'example-hospital.com' from the page addresses in the file."
+  ]
+ },
+ "gsc_queries.csv": {
+  "competitor": "example-hospital.com",
+  "duplicates": 0,
+  "kind": "keywords",
+  "mapping": {
+   "keyword": "Top queries",
+   "position": "Position",
+   "traffic": "Clicks"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "example-hospital.com",
+    "competitor_domain": "example-hospital.com",
+    "cpc": null,
+    "difficulty": null,
+    "informational": true,
+    "kd": null,
+    "keyword": "knee replacement age",
+    "position": 6.2,
+    "serp_features": null,
+    "source_tool": "gsc",
+    "traffic": 340,
+    "transactional": false,
+    "url": null,
+    "volume": null
+   },
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "example-hospital.com",
+    "competitor_domain": "example-hospital.com",
+    "cpc": null,
+    "difficulty": null,
+    "informational": true,
+    "kd": null,
+    "keyword": "acl tear symptoms",
+    "position": 9.8,
+    "serp_features": null,
+    "source_tool": "gsc",
+    "traffic": 120,
+    "transactional": false,
+    "url": null,
+    "volume": null
+   }
+  ],
+  "source_tool": "gsc",
+  "status": "done",
+  "warnings": [
+   "No search volume column found, so volume is left empty (DATA NOT AVAILABLE)."
+  ]
+ },
+ "moz_keyword_explorer.csv": {
+  "competitor": "spine-example.com",
+  "duplicates": 0,
+  "kind": "keywords",
+  "mapping": {
+   "difficulty": "Difficulty",
+   "keyword": "Keyword",
+   "volume": "Monthly Volume"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "spine-example.com",
+    "competitor_domain": "spine-example.com",
+    "cpc": null,
+    "difficulty": 48,
+    "informational": true,
+    "kd": 48,
+    "keyword": "spine surgery recovery",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "moz",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 1700
+   },
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "spine-example.com",
+    "competitor_domain": "spine-example.com",
+    "cpc": null,
+    "difficulty": 39,
+    "informational": true,
+    "kd": 39,
+    "keyword": "spinal fusion risks",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "moz",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 501
+   },
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "spine-example.com",
+    "competitor_domain": "spine-example.com",
+    "cpc": null,
+    "difficulty": 12,
+    "informational": true,
+    "kd": 12,
+    "keyword": "scoliosis brace",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "moz",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 10
+   }
+  ],
+  "source_tool": "moz",
+  "status": "done",
+  "warnings": [
+   "No position column found, so ranking position is left empty (DATA NOT AVAILABLE)."
+  ]
+ },
+ "moz_top_pages.csv": {
+  "competitor": "spine-example.com",
+  "duplicates": 0,
+  "kind": "pages",
+  "mapping": {
+   "traffic": "Estimated Traffic",
+   "url": "URL"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "competitor": "spine-example.com",
+    "competitor_domain": "spine-example.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "moz",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 2100,
+    "url": "https://spine-example.com/recovery/"
+   },
+   {
+    "competitor": "spine-example.com",
+    "competitor_domain": "spine-example.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "moz",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 900,
+    "url": "https://spine-example.com/fusion/"
+   }
+  ],
+  "source_tool": "moz",
+  "status": "done",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'spine-example.com' from the page addresses in the file."
+  ]
+ },
+ "semrush_organic_keywords.csv": {
+  "competitor": "ortho-example.org",
+  "duplicates": 1,
+  "kind": "keywords",
+  "mapping": {
+   "cpc": "CPC",
+   "difficulty": "Keyword Difficulty",
+   "intent": "Keyword Intents",
+   "keyword": "Keyword",
+   "position": "Position",
+   "serp_features": "SERP Features by Keyword",
+   "traffic": "Traffic",
+   "url": "URL",
+   "volume": "Search Volume"
+  },
+  "reason": "2 rows skipped: 1 x '…' looks like a spreadsheet formula, not a keyword; 1 x Position: '…' is not a number. 1 repeated rows merged",
+  "rejected": [
+   {
+    "line": 5,
+    "reason": "'=sum(a1)' looks like a spreadsheet formula, not a keyword"
+   },
+   {
+    "line": 6,
+    "reason": "Position: 'abc' is not a number"
+   }
+  ],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "ortho-example.org",
+    "competitor_domain": "ortho-example.org",
+    "cpc": 2.3,
+    "difficulty": 51,
+    "informational": true,
+    "kd": 51,
+    "keyword": "hip replacement recovery",
+    "position": 3,
+    "serp_features": null,
+    "source_tool": "semrush",
+    "traffic": 510,
+    "transactional": false,
+    "url": "https://www.ortho-example.org/hip-recovery",
+    "volume": 5400
+   },
+   {
+    "branded": false,
+    "commercial": true,
+    "competitor": "ortho-example.org",
+    "competitor_domain": "ortho-example.org",
+    "cpc": 4.1,
+    "difficulty": 61,
+    "informational": false,
+    "kd": 61,
+    "keyword": "hip replacement cost",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "semrush",
+    "traffic": 80,
+    "transactional": true,
+    "url": "https://www.ortho-example.org/cost",
+    "volume": 3200
+   }
+  ],
+  "source_tool": "semrush",
+  "status": "partial",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'ortho-example.org' from the page addresses in the file."
+  ]
+ },
+ "semrush_top_pages.csv": {
+  "competitor": "ortho-example.org",
+  "duplicates": 0,
+  "kind": "pages",
+  "mapping": {
+   "keywords_count": "Number of Keywords",
+   "traffic": "Traffic",
+   "url": "URL"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "competitor": "ortho-example.org",
+    "competitor_domain": "ortho-example.org",
+    "keywords_count": 540,
+    "page_type": null,
+    "source_tool": "semrush",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 12400,
+    "url": "https://www.ortho-example.org/hip-recovery"
+   },
+   {
+    "competitor": "ortho-example.org",
+    "competitor_domain": "ortho-example.org",
+    "keywords_count": 90,
+    "page_type": null,
+    "source_tool": "semrush",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 1200,
+    "url": "https://www.ortho-example.org/cost"
+   },
+   {
+    "competitor": "ortho-example.org",
+    "competitor_domain": "ortho-example.org",
+    "keywords_count": 3,
+    "page_type": null,
+    "source_tool": "semrush",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 0,
+    "url": "https://www.ortho-example.org/"
+   }
+  ],
+  "source_tool": "semrush",
+  "status": "done",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'ortho-example.org' from the page addresses in the file."
+  ]
+ },
+ "ubersuggest_keywords.xlsx": {
+  "competitor": "shoulder-example.com",
+  "duplicates": 0,
+  "kind": "keywords",
+  "mapping": {
+   "cpc": "CPC",
+   "difficulty": "SEO Difficulty (SD)",
+   "keyword": "Keyword",
+   "volume": "Volume"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "shoulder-example.com",
+    "competitor_domain": "shoulder-example.com",
+    "cpc": 1.8,
+    "difficulty": 41,
+    "informational": true,
+    "kd": 41,
+    "keyword": "shoulder pain at night",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "ubersuggest",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 12100
+   },
+   {
+    "branded": false,
+    "commercial": false,
+    "competitor": "shoulder-example.com",
+    "competitor_domain": "shoulder-example.com",
+    "cpc": 2.1,
+    "difficulty": 55,
+    "informational": true,
+    "kd": 55,
+    "keyword": "rotator cuff tear",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "ubersuggest",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 6600
+   },
+   {
+    "branded": false,
+    "commercial": true,
+    "competitor": "shoulder-example.com",
+    "competitor_domain": "shoulder-example.com",
+    "cpc": 3,
+    "difficulty": 47,
+    "informational": false,
+    "kd": 47,
+    "keyword": "frozen shoulder treatment",
+    "position": null,
+    "serp_features": null,
+    "source_tool": "ubersuggest",
+    "traffic": null,
+    "transactional": false,
+    "url": null,
+    "volume": 3600
+   }
+  ],
+  "source_tool": "ubersuggest",
+  "status": "done",
+  "warnings": [
+   "No position column found, so ranking position is left empty (DATA NOT AVAILABLE)."
+  ]
+ },
+ "ubersuggest_top_pages.xlsx": {
+  "competitor": "shoulder-example.com",
+  "duplicates": 0,
+  "kind": "pages",
+  "mapping": {
+   "traffic": "Est. Visits",
+   "url": "URL"
+  },
+  "reason": "",
+  "rejected": [],
+  "rows": [
+   {
+    "competitor": "shoulder-example.com",
+    "competitor_domain": "shoulder-example.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "ubersuggest",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 3100,
+    "url": "https://shoulder-example.com/frozen-shoulder"
+   },
+   {
+    "competitor": "shoulder-example.com",
+    "competitor_domain": "shoulder-example.com",
+    "keywords_count": null,
+    "page_type": null,
+    "source_tool": "ubersuggest",
+    "top_keyword": null,
+    "top_kw_position": null,
+    "top_kw_volume": null,
+    "traffic": 2200,
+    "url": "https://shoulder-example.com/rotator-cuff"
+   }
+  ],
+  "source_tool": "ubersuggest",
+  "status": "done",
+  "warnings": [
+   "You did not enter a competitor domain, so we used 'shoulder-example.com' from the page addresses in the file."
+  ]
+ }
+}

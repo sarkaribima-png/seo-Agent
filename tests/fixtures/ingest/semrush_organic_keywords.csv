@@ -1,0 +1,6 @@
+Keyword,Position,Previous position,Search Volume,Keyword Difficulty,CPC,URL,Traffic,Traffic (%),Traffic Cost,Competition,Number of Results,Trends,Timestamp,SERP Features by Keyword,Keyword Intents,Position Type
+Hip Replacement Recovery,4,6,5400,51,2.3,https://www.ortho-example.org/hip-recovery,420,3.1,900,0.4,12000000,"1,1,1",2026-11-01,Featured snippet,informational,Organic
+hip  replacement recovery,3,4,5400,51,2.3,https://www.ortho-example.org/hip-recovery,510,3.8,1100,0.4,12000000,"1,1,1",2026-11-01,,informational,Organic
+hip replacement cost,n/a,,3.2K,61%,4.1,https://www.ortho-example.org/cost,80,0.6,300,0.5,800000,,2026-11-01,,"commercial, transactional",Organic
+=SUM(A1),1,1,10,5,0,,1,0,0,0,0,,,,informational,Organic
+bad position kw,abc,,10,5,0,,1,0,0,0,0,,,,,Organic
