@@ -168,7 +168,25 @@ def truthy(v):
 
 
 # ---------------------------------------------------------------- reading files
+def _unmangle(data):
+    """Repair a UTF-16 export that was opened in a spreadsheet and re-saved as CSV: the BOM became U+FFFD bytes,
+    the line was cut into cells at every comma byte (each cell quoted, inner quotes doubled) and NUL bytes were kept.
+    We read the bytes as latin-1 CSV, join the cells back with commas and decode the result as UTF-16LE."""
+    if data[:1] != b'"' or b"\x00" not in data[:400]: return None
+    out = []
+    for i, row in enumerate(csv.reader(io.StringIO(data.decode("latin-1"), newline=""))):
+        if not row: continue
+        raw = b",".join(c.encode("latin-1") for c in row)
+        if i > 0 and raw[:1] == b"\x00": raw = raw[1:]
+        while raw[:3] == b"\xef\xbf\xbd": raw = raw[3:]
+        if len(raw) % 2: raw = raw[:-1]
+        out.append(raw.decode("utf-16-le", errors="replace"))
+    return "\n".join(out) if out else None
+
+
 def _decode(data):
+    fixed = _unmangle(data)
+    if fixed is not None: return fixed
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"): return data.decode("utf-16", errors="replace")
     if data[:3] == b"\xef\xbb\xbf": return data[3:].decode("utf-8", errors="replace")
     if len(data) > 4 and data[1:2] == b"\x00" and data[3:4] == b"\x00": return data.decode("utf-16le", errors="replace")
@@ -390,6 +408,9 @@ def parse_file(data, filename="", kind=None, competitor=None):
     auto = detect_kind(heads)
     if kind is None:
         kind = auto
+        _h = " ".join(norm_header(h) for h in heads)
+        if not kind and "date" in _h and "organic positions" in _h and "url" not in _h:
+            raise IngestError("This is a 'positions history' report (counts of keywords over time). It has no pages or keywords, so it cannot be used for a content plan. In Semrush export 'Organic Research → Positions' (keywords) or 'Pages' (top pages) instead.")
         if not kind: raise IngestError("We could not tell if this is a top-pages or a top-keywords file. We saw: " + ", ".join(seen) + ". Choose the type yourself, or include a 'Keyword' or 'URL' column.")
     elif auto and auto != kind:
         nh = set(map(norm_header, heads))
