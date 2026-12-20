@@ -1,0 +1,20 @@
+name: site-addresses
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: "site id"
+        default: "khare"
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - run: python -m seo_agent.site_addresses ${{ github.event.inputs.site || 'all' }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
