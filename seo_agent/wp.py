@@ -3,8 +3,12 @@ def secret(name):
     """A GitHub secret by name. Works for any site added later, as long as the secrets are named PREFIX_WP_USER / PREFIX_WP_APP_PASSWORD."""
     v = os.environ.get(name)
     if v: return v
-    try: return (json.loads(os.environ.get("SECRETS_JSON") or "{}")).get(name)
-    except ValueError: return None
+    try:
+        v = (json.loads(os.environ.get("SECRETS_JSON") or "{}")).get(name)
+        if v: return v
+    except ValueError: pass
+    from .vault import from_vault   # last resort: the encrypted vault (saved from the dashboard). Needs SEO_VAULT_KEY; returns None if absent.
+    return from_vault(name)
 class WP:
     def __init__(self, site):
         p = site.get("secrets_prefix") or site["id"].upper(); self.base = site["wp_base"].rstrip("/")

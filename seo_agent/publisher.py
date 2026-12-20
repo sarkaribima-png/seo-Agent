@@ -7,6 +7,7 @@ Nothing here edits a live page except through content.publish_one (already-appro
 import os, re, sys, json, datetime as dt
 from urllib.parse import urlparse
 from . import sb
+from . import failure_reasons as FR
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 UTC = dt.timezone.utc
@@ -202,20 +203,22 @@ def reconcile(site, content, t, get, pid_of):
 
 def publish_site(site, w, content, t, get=fetch):
     sid = site["id"]; cap = cap_for(site); done = published_today(sid, t)
-    if len(done) >= cap: return print(f"cap reached: {len(done)}/{cap} for IST day {ist_day(t)}")
-    if not in_window(t, site): return print("outside publish window", window_for(site), "IST")
+    if len(done) >= cap: return FR.waiting(sid, "publisher", f"cap reached: {len(done)}/{cap} for IST day {ist_day(t)}")
+    if not in_window(t, site): return FR.waiting(sid, "publisher", f"outside publish window {window_for(site)} IST")
     gap = gap_minutes(site, cap)
-    if done and gap and t - max(parse_ts(r["published_at"]) for r in done) < dt.timedelta(minutes=gap): return print(f"spacing: next post at least {gap} min after the last one")
+    if done and gap and t - max(parse_ts(r["published_at"]) for r in done) < dt.timedelta(minutes=gap): return FR.waiting(sid, "publisher", f"spacing: next post at least {gap} min after the last one")
     pid_of = getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None)
     for p in sb.select("content_posts", site_id=f"eq.{sid}", status="eq.approved", order="approved_at.asc", limit="20"):
         g = gates_for(site, p, content); bad = failed(g)
-        if bad.get("reviewer") and len(bad) == 1: print("waiting for reviewer:", p["title"]); continue
+        if bad.get("reviewer") and len(bad) == 1:
+            FR.waiting(sid, f"publisher:post:{p['id']}", "waiting for reviewer: " + str(p["title"]), {"title": p.get("title"), "reviewer_name": site.get("reviewer_name")}); continue
         if bad:
             msgs = [f"publisher gate {k}: {v['detail']}" for k, v in bad.items()]
-            sb.update("content_posts", {"id": p["id"]}, {"status": "draft", "issues": [i for i in (p.get("issues") or []) if not str(i).startswith("publisher gate")] + msgs}); print("blocked:", p["title"], msgs); continue
-        url = content.publish_one(site, w, p)
-        if not url: print("not published (publish_one skipped it):", p["title"]); continue
-        row, _ = log_row(sid, p, url, t, g); print("published:", p["title"], url); after_publish(site, row, p, url, t, get, pid_of)
+            sb.update("content_posts", {"id": p["id"]}, {"status": "draft", "issues": [i for i in (p.get("issues") or []) if not str(i).startswith("publisher gate")] + msgs}); print("blocked:", p["title"], msgs); FR.fail(sid, f"publisher:post:{p['id']}", "; ".join(msgs), {"title": p.get("title")}); continue
+        try: url = content.publish_one(site, w, p)
+        except Exception as e: FR.fail(sid, f"publisher:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")}); raise
+        if not url: FR.waiting(sid, f"publisher:post:{p['id']}", "not published (publish_one skipped it): " + str(p["title"]), {"title": p.get("title")}); continue
+        row, _ = log_row(sid, p, url, t, g); print("published:", p["title"], url); FR.ok(sid, f"publisher:post:{p['id']}"); after_publish(site, row, p, url, t, get, pid_of)
         return   # one post per run: this is what spaces the posts out
 
 
@@ -247,7 +250,7 @@ def run_site(site_id, t=None, get=fetch, inspect=gsc_inspect):
         if not hasattr(content, "publish_one"): raise RuntimeError("content.py needs publish_one(); apply agents2/publisher/PATCHES.md first")
         w = wp.client(cfg); reconcile(site, content, t, get, getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None))
         publish_site(site, w, content, t, get)
-    else: print("site paused: no publishing")
+    else: FR.skipped(site_id, "publisher", "site paused: no publishing")
     check_index(site, t, get, inspect)
 
 

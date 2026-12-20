@@ -3,6 +3,7 @@ Run: python -m seo_agent.content write <site_id>   |   python -m seo_agent.conte
 import os, re, io, sys, json, base64, html as htmlmod, datetime as dt
 import requests
 from . import sb
+from . import failure_reasons as FR
 from .humanize import RULES, lint, plain
 
 TARGET_GRADE = float(os.environ.get("READABILITY_TARGET", "5.5"))
@@ -349,7 +350,7 @@ def write(site_id):
     cfg = run.sites()[site_id]; site = run.ensure_site(cfg); w = wp.client(cfg)
     if site["mode"] == "paused": return print("site paused")
     ideas = sb.select("content_ideas", site_id=f"eq.{site_id}", status="eq.approved", attempts="lt.2", order="decided_at.asc", limit=str(MAX_DRAFTS))
-    if not ideas: return print("no approved ideas waiting")
+    if not ideas: return FR.waiting(site_id, "content", "no approved ideas waiting")
     for idea in ideas:
         sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafting", "attempts": (idea.get("attempts") or 0) + 1})
         try:
@@ -399,14 +400,14 @@ def publish(site_id):
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat()
     done = len(sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.published", published_at=f"gte.{since}", select="id"))
     room = int(1 if site.get("posts_per_day") is None else site["posts_per_day"]) - done
-    if room <= 0: return print("daily post limit reached")
+    if room <= 0: return FR.waiting(site_id, "content", "daily post limit reached")
     for p in sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.approved", order="approved_at.asc", limit=str(room)):
-        if site.get("reviewer_required") and not p.get("reviewed_at"): print("skipped, not reviewed yet:", p["title"]); continue
+        if site.get("reviewer_required") and not p.get("reviewed_at"): FR.waiting(site_id, f"content:post:{p['id']}", "skipped, not reviewed yet: " + str(p["title"]), {"title": p.get("title")}); continue
         probs = lint(p["html"], site.get("banned_terms") or [], site.get("profile") == "medical")
         if probs: sb.update("content_posts", {"id": p["id"]}, {"status": "draft", "issues": probs}); print("sent back:", p["title"], probs); continue
         try: publish_one(site, w, p)
         except Exception as e:
-            sb.update("content_posts", {"id": p["id"]}, {"error": str(e)[:300]}); print("PUBLISH FAILED", p["title"], e)
+            sb.update("content_posts", {"id": p["id"]}, {"error": str(e)[:300]}); print("PUBLISH FAILED", p["title"], e); FR.fail(site_id, f"content:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")})
 
 
 if __name__ == "__main__":

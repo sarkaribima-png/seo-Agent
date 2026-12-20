@@ -23,7 +23,7 @@ Reply with a JSON array only: [{"title":"","primary_keyword":"","secondary_keywo
 
 
 def page_candidates(site_id):
-    rows = sb.select("competitor_pages", site_id=f"eq.{site_id}", order="traffic.desc", limit="300")
+    rows = sb.select("competitor_pages", site_id=f"eq.{site_id}", order="traffic.desc.nullslast", limit="300")
     out = []
     for r in rows:
         path = urlparse(r["url"]).path.strip("/")
@@ -34,7 +34,7 @@ def page_candidates(site_id):
 
 
 def keyword_candidates(site_id):
-    rows = sb.select("competitor_keywords", site_id=f"eq.{site_id}", branded="eq.false", order="volume.desc", limit="400")
+    rows = sb.select("competitor_keywords", site_id=f"eq.{site_id}", branded="eq.false", order="volume.desc.nullslast", limit="400")
     out = []
     for r in rows:
         if r.get("kd") is not None and r["kd"] > 45: continue

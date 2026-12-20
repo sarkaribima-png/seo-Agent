@@ -193,7 +193,7 @@ def slugify(q): return "/" + "-".join(tokens(q) or [q.replace(" ", "-")])[:60] +
 # ---------------- gaps from imported competitor keywords ----------------
 def competitor_gaps(site_id, own_queries, banned=(), names=()):
     """Non-branded keywords a competitor ranks top-20 for (Ahrefs import) that none of our GSC queries cover. No competitor name is kept."""
-    try: rows = sb.select("competitor_keywords", site_id=f"eq.{site_id}", branded="eq.false", order="volume.desc", limit="500")
+    try: rows = sb.select("competitor_keywords", site_id=f"eq.{site_id}", branded="eq.false", order="volume.desc.nullslast", limit="500")
     except Exception as e: print("competitor_keywords not readable:", str(e)[:100]); return []
     out, seen = [], []
     for r in rows:

@@ -17,11 +17,12 @@ def site_ids(arg, kinds=None):
 def each(arg, fn, kinds=None):
     """Run fn(site_id) for one site, or for every active site. One site failing does not stop the others. Each run is logged to agent_runs (never raises)."""
     from .runlog import log_run
+    from . import failure_reasons as FR
     bad = 0; mod = getattr(fn, "__module__", "") .rsplit(".", 1)[-1]
     for sid in site_ids(arg, kinds):
-        print(f"--- {sid} ---"); t0 = time.time()
-        try: fn(sid); log_run(mod, sid, True, time.time() - t0)
-        except Exception as e: bad += 1; print(f"SITE {sid} FAILED: {e}"); log_run(mod, sid, False, time.time() - t0, str(e))
+        print(f"--- {sid} ---"); t0 = time.time(); FR.begin(sid, mod)
+        try: fn(sid); log_run(mod, sid, True, time.time() - t0); FR.ok_unless_touched(sid, mod); FR.clear_stale_waiting(sid, mod)
+        except Exception as e: bad += 1; print(f"SITE {sid} FAILED: {e}"); log_run(mod, sid, False, time.time() - t0, str(e)); FR.fail_unless_covered(sid, mod, e)
     if bad: sys.exit(1)
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def ensure_site(site):
