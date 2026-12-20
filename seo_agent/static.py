@@ -468,9 +468,17 @@ class Static(WP):
         m = re.search(r"<!--SAB-CONTENT-->.*?<!--/SAB-CONTENT-->", h, re.S)
         if m: h = h[:m.start()] + "<!--SAB-CONTENT-->" + inner + "<!--/SAB-CONTENT-->" + h[m.end():]
         else:
-            m = re.search(r"(<main\b[^>]*>).*?(</main>)", h, re.S | re.I) or re.search(r"(<article\b[^>]*>).*?(</article>)", h, re.S | re.I)
-            if not m: raise RuntimeError(f"The template page {turl} has no <main> or <article>. Put <!--SAB-CONTENT--><!--/SAB-CONTENT--> where post text should go, or set another template page for this site.")
-            h = h[:m.start()] + m.group(1) + inner + m.group(2) + h[m.end():]
+            m = re.search(r"(<main\b[^>]*>).*?(</main>)", h, re.S | re.I)
+            if not m:
+                # A full landing page as template (no <main>): keep only its header, footer and head, and put the post in its own section between them.
+                # Taking the first <article> here would drop the post inside one of the page's cards.
+                hd = re.search(r"</header>", h, re.I); ft = re.search(r"<footer\b", h, re.I)
+                if hd and ft and hd.end() < ft.start():
+                    h = h[:hd.end()] + '<main class="sab-main"><section class="sec"><div class="wrap prose">' + inner + "</div></section></main>" + h[ft.start():]
+                    m = True
+            if m is True: pass
+            elif not (m := m or re.search(r"(<article\b[^>]*>).*?(</article>)", h, re.S | re.I)): raise RuntimeError(f"The template page {turl} has no <main> or <article>. Put <!--SAB-CONTENT--><!--/SAB-CONTENT--> where post text should go, or set another template page for this site.")
+            else: h = h[:m.start()] + m.group(1) + inner + m.group(2) + h[m.end():]
         meta = p.get("meta_description") or ""; title = p.get("meta_title") or p["title"]; _, h = new_seo(h, title, meta)
         if not TITLE.search(h): h = _into_head(h, f"<title>{_esc(title)}</title>")
         h = strip_rating_markup(h)   # template JSON-LD and Review / Rating microdata never reach a new post
