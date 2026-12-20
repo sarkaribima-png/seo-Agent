@@ -461,7 +461,10 @@ class Static(WP):
         imgs = p.get("images") or []; date = (p.get("published_at") or dt.datetime.now(dt.timezone.utc).isoformat())[:10]
         hero = f'<img src="{_esc(imgs[0]["url"])}" alt="{_esc(imgs[0].get("alt") or p["title"])}" width="{imgs[0].get("w", 1536)}" height="{imgs[0].get("h", 1024)}" style="max-width:100%;height:auto">' if imgs and imgs[0]["url"] not in p["html"] else ""
         rev = f'<p class="sab-meta">Medically reviewed by {_esc(self.site["reviewer_name"])}</p>' if self.site.get("reviewer_required") and self.site.get("reviewer_name") else ""
-        inner = f'<article class="sab-post"><h1>{_esc(p["title"])}</h1><p class="sab-meta">Published {date}</p>{rev}{hero}{p["html"]}</article>'
+        try: shown = dt.date.fromisoformat(date).strftime("%d %B %Y").lstrip("0")
+        except ValueError: shown = date
+        css = '<style>.sab-meta{color:#5b6470;font-size:.92rem;margin:.25rem 0 .6rem}</style>'
+        inner = f'{css}<article class="sab-post"><h1>{_esc(p["title"])}</h1><p class="sab-meta">Published {shown}</p>{rev}{hero}{p["html"]}</article>'
         m = re.search(r"<!--SAB-CONTENT-->.*?<!--/SAB-CONTENT-->", h, re.S)
         if m: h = h[:m.start()] + "<!--SAB-CONTENT-->" + inner + "<!--/SAB-CONTENT-->" + h[m.end():]
         else:
@@ -496,7 +499,7 @@ class Static(WP):
         except ValueError: date = d
         vals = {"{url}": _esc(url), "{title}": _esc(p["title"]), "{desc}": _esc(p.get("meta_description") or ""), "{img}": _esc(img), "{date}": date,
                 "{read}": f"{max(1, round(words / 200))} min read", "{cat}": _esc(p.get("category") or self.site.get("default_category") or "Guide")}
-        tpl = self.site.get("card_html") or '<article class="sab-card"><h3><a href="{url}">{title}</a></h3><p>{desc}</p></article>'
+        tpl = self.site.get("card_html") or '<article class="sab-card"><h3><a href="{url}">{title}</a></h3><p class="sab-meta">{date} \u00b7 {read}</p><p>{desc}</p></article>'
         for k, v in vals.items(): tpl = tpl.replace(k, v)
         return re.sub(r'<img\b[^>]*\bsrc=""[^>]*>', "", tpl)
     @staticmethod
