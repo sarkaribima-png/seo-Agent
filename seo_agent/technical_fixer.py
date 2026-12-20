@@ -463,6 +463,11 @@ def proposal_for(site_id, site, fix, ctx, post_id):
     else: base.update(old={"before": fix["before"]}, new={"fix_type": ft, "target_url": fix["target_url"], "before": fix["before"], "after": fix["after"], "code": fix["code"], "risk": risk})
     return base
 
+def _add_proposal(prop):
+    """One open suggestion per page and fix: an identical pending one is reused, an older different one is marked rejected (see propose.add)."""
+    from . import propose
+    return propose.add(prop)[0] if hasattr(propose, "add") else sb.insert("proposals", [prop])[0]
+
 def fix_rows(site_id, issues, fix, proposal, cost):
     st = proposal["status"] if proposal else "proposed"
     return [{"issue_id": i.get("id"), "site_id": site_id, "url": fix["target_url"], "code": i["code"], "fix_type": fix["fix_type"], "risk": fix["risk"], "status": "approved" if st == "approved" else "proposed",
@@ -664,7 +669,7 @@ def run(site_id, maxn=None, dry=False, fetcher=None, askf=None, client=None, sle
         if dry:
             print(json.dumps({k: fix[k] for k in ("fix_type", "risk", "code", "target_url", "before", "after", "confidence", "source")}, ensure_ascii=False)[:600]); continue
         ins = None
-        if prop: ins = sb.insert("proposals", [prop])[0]; nprop += 1; nauto += prop["status"] == "approved"
+        if prop: ins = _add_proposal(prop); nprop += 1; nauto += prop["status"] == "approved"
         else: nman += 1
         sb.insert("tech_fixes", fix_rows(site_id, grp, fix, ins, cost))
     if not dry:

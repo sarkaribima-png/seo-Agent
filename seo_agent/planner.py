@@ -35,6 +35,10 @@ def _try_all(table, gaps, **params):
     """Optional table: if it does not exist (or the read fails) say so instead of failing the whole plan."""
     try: return _all(table, **params)
     except Exception as e:
+        # Only a table that is not there yet is a gap. A wrong column name or any other error must stop the plan:
+        # carrying on without our own pages would plan topics we have already published.
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        if code is not None and code != 404 and not re.search(r"(?i)relation \"?\w+\"? does not exist|could not find the table", str(e)): raise
         gaps.append(f"{table}: {NA} ({str(e)[:80]})"); return []
 
 def _delete(table, match):
@@ -49,12 +53,13 @@ def _now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def norm(text):
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip()
 
+PRICE_WORDS = {"price", "pricing", "fee", "charge", "rate"}      # "cost" and "price" searches are one topic: two posts on them would compete
 def tokens(text):
     out = set()
     for w in norm(text).split():
         if w in STOP: continue
         if len(w) > 3 and w.endswith("s") and not w.endswith("ss"): w = w[:-1]
-        out.add(w)
+        out.add("cost" if w in PRICE_WORDS else w)
     return frozenset(out)
 
 def slug_text(url):
@@ -137,7 +142,7 @@ def load(site_id, gaps):
     d = {"site": site,
          "settings": (_try_all("site_settings_owner", gaps, **q) or [{}])[0],
          "kw": _try_all("competitor_keywords", gaps, **q), "pages": _try_all("competitor_pages", gaps, **q),
-         "posts": _try_all("content_posts", gaps, select="id,title,status,publish_url,primary_keyword", **q) or [],
+         "posts": _try_all("content_posts", gaps, select="id,title,status,publish_url,slug,idea_id", **q) or [],
          "ideas": _try_all("content_ideas", gaps, select="id,title,primary_keyword,status", **q),
          "plan": _try_all("content_plan", gaps, **q),
          "gsc": _try_all("gsc_daily", gaps, select="page,impressions,clicks,position,date", **q),
@@ -151,10 +156,10 @@ def medical(site): return bool(site.get("reviewer_required") or site.get("profil
 
 def existing_topics(d):
     """Everything we already cover or decided about: [(label, tokens, url, kind)]."""
-    out = []
+    out = []; idea_kw = {i.get("id"): i.get("primary_keyword") for i in d["ideas"]}
     for p in d["posts"]:
         if p.get("status") in ("rejected", "failed"): continue
-        for txt in (p.get("primary_keyword"), p.get("title"), slug_text(p.get("publish_url"))):
+        for txt in (p.get("primary_keyword") or idea_kw.get(p.get("idea_id")), p.get("title"), slug_text(p.get("publish_url")), (p.get("slug") or "").replace("-", " ")):
             if txt: out.append((p.get("title") or txt, tokens(txt), p.get("publish_url"), "page"))
     seen = {u for _, _, u, _ in out if u}
     for r in d["gsc"]:
@@ -400,14 +405,17 @@ def generate(site_id, weeks=4, today=None, use_llm=True, save=True):
     """Build the plan and save it. Old suggestions are replaced; anything the owner already decided is kept."""
     try: res = build(site_id, weeks, today, use_llm)
     except Exception as e:
-        status_note(site_id, "failed", "plan_failed", "The content plan could not be built: " + _plain(e), "Try again in a few minutes. If it keeps happening, contact support.", "build_plan"); raise
+        status_note(site_id, "failed", "plan_failed", "The content plan could not be built: " + _plain(e), "Try again in a few minutes. If it keeps happening, contact support.", "contentplan"); raise
     if not save: return res
     if res["reason"] and not res["items"]:
-        status_note(site_id, "waiting", "plan_empty", res["reason"], "Upload competitor data, then build the plan again." if "uploaded" in res["reason"] else "", "build_plan"); return res
-    _delete("content_plan", {"site_id": site_id, "status": "suggested"})
-    rows = [{**i, "created_at": _now()} for i in res["items"]]
-    if rows: res["saved"] = sb.insert("content_plan", rows)
-    status_note(site_id, "ok", None, f"Plan built: {len(rows)} topic(s) ready for your review.", "", "build_plan")
+        status_note(site_id, "waiting", "plan_empty", res["reason"], "Upload competitor data, then build the plan again." if "uploaded" in res["reason"] else "", "contentplan"); return res
+    try:
+        _delete("content_plan", {"site_id": site_id, "status": "suggested"})
+        rows = [{**i, "created_at": _now()} for i in res["items"]]
+        if rows: res["saved"] = sb.insert("content_plan", rows)
+    except Exception as e:      # saving failed: say so in plain English on the Status page, then let the caller see the error too
+        status_note(site_id, "failed", "plan_failed", "The content plan could not be saved: " + _plain(e), "Try again in a few minutes. If it keeps happening, contact support.", "contentplan"); raise
+    status_note(site_id, "ok", None, f"Plan built: {len(rows)} topic(s) ready for your review.", "", "contentplan")
     return res
 
 def _plain(e):
@@ -418,7 +426,8 @@ def _plain(e):
 
 def status_note(site_id, state, code, plain, fix, action):
     """Best effort: the status agent's task_status table. Never blocks the plan."""
-    try: sb.insert("task_status", [{"site_id": site_id, "task": "content_plan", "state": state, "reason_code": code, "reason_plain": plain, "fix_hint": fix or None, "retry_action": action, "created_at": _now()}])
+    try: sb.insert("task_status", [{"site_id": site_id, "task": "content_plan", "label": "The content plan was not built" if state != "ok" else None, "state": state, "reason_code": code,
+                                    "reason_plain": plain, "fix_hint": fix or None, "retry_action": action if state == "failed" else None, "created_at": _now()}])
     except Exception as e: print("status not written:", str(e)[:80])
 
 
@@ -451,7 +460,7 @@ def approve(plan_id, today=None):
             idea_id = sb.insert("content_ideas", [row])[0]["id"]
     except Exception as e:
         reason = "Your approval could not be saved: " + _plain(e); sb.update("content_plan", {"id": plan_id}, {"reason": reason})
-        status_note(it["site_id"], "failed", "approve_failed", reason, "Press Approve again.", "approve_plan_item"); raise
+        status_note(it["site_id"], "failed", "approve_failed", reason, "Press Approve again.", None); raise
     sb.update("content_plan", {"id": plan_id}, {"status": "approved", "idea_id": idea_id, "reason": None, "updated_at": _now()})
     return idea_id
 

@@ -8,6 +8,7 @@ import os, re, sys, json, datetime as dt
 from urllib.parse import urlparse
 from . import sb
 from . import failure_reasons as FR
+from . import draft_gates, plan_status
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 UTC = dt.timezone.utc
@@ -66,6 +67,12 @@ def gates_for(site, p, content):
         if n and n.lower() in text: bad.append(f"competitor name '{n}'")
     if RANKING.search(text): bad.append("ranking or guarantee claim")
     g["claims"] = {"ok": not bad, "detail": "; ".join(bad) or "clean"}
+    if not g["reviewer"]["ok"]: pass   # still waiting for the doctor: the safety checks run again once the doctor has approved, before anything goes live
+    else:
+      try:   # same checks the draft went through, plus the competitor domains from uploads (competitors, claims, links; length and disclaimer gates were applied when the draft was made)
+        dg = draft_gates.check_post(site, p); keep = {k: v for k, v in dg["gates"].items() if k in ("competitors", "claims", "links")}
+        g["draft_quality"] = {"ok": all(v["ok"] for v in keep.values()), "detail": " ".join(v["detail"] for v in keep.values() if not v["ok"]) or "clean"}
+      except Exception as e: g["draft_quality"] = {"ok": False, "detail": "The quality check could not run (" + str(e)[:80] + ")."}
     g["content_present"] = {"ok": bool(html.strip() and p.get("title")), "detail": "title and html present" if html.strip() and p.get("title") else "empty title or html"}
     return g
 def failed(g): return {k: v for k, v in g.items() if not v["ok"]}
@@ -214,7 +221,10 @@ def publish_site(site, w, content, t, get=fetch):
             FR.waiting(sid, f"publisher:post:{p['id']}", "waiting for reviewer: " + str(p["title"]), {"title": p.get("title"), "reviewer_name": site.get("reviewer_name")}); continue
         if bad:
             msgs = [f"publisher gate {k}: {v['detail']}" for k, v in bad.items()]
-            sb.update("content_posts", {"id": p["id"]}, {"status": "draft", "issues": [i for i in (p.get("issues") or []) if not str(i).startswith("publisher gate")] + msgs}); print("blocked:", p["title"], msgs); FR.fail(sid, f"publisher:post:{p['id']}", "; ".join(msgs), {"title": p.get("title")}); continue
+            plain_msgs = "Needs changes: " + " ".join(draft_gates.plain_gate(k, v["detail"]) for k, v in bad.items())[:850]
+            sb.update("content_posts", {"id": p["id"]}, {"status": "needs_changes" if set(bad) == {"draft_quality"} else "draft", "issues": [i for i in (p.get("issues") or []) if not str(i).startswith(("publisher gate", "Needs changes"))] + [plain_msgs] + msgs}); print("blocked:", p["title"], msgs)
+            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "in_review", plain_msgs[:300], force=True)
+            FR.fail(sid, f"publisher:post:{p['id']}", "; ".join(msgs), {"title": p.get("title")}); continue
         try: url = content.publish_one(site, w, p)
         except Exception as e: FR.fail(sid, f"publisher:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")}); raise
         if not url: FR.waiting(sid, f"publisher:post:{p['id']}", "not published (publish_one skipped it): " + str(p["title"]), {"title": p.get("title")}); continue
@@ -246,12 +256,13 @@ def check_index(site, t, get=fetch, inspect=gsc_inspect):
 def run_site(site_id, t=None, get=fetch, inspect=gsc_inspect):
     from . import run as R, wp, content
     t = t or now_utc(); cfg = R.sites()[site_id]; site = {**cfg, **R.ensure_site(cfg)}
+    plan_status.sync(site_id, site)   # plan items follow the real state (approved posts show as scheduled)
     if site.get("mode") != "paused":
         if not hasattr(content, "publish_one"): raise RuntimeError("content.py needs publish_one(); apply agents2/publisher/PATCHES.md first")
         w = wp.client(cfg); reconcile(site, content, t, get, getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None))
         publish_site(site, w, content, t, get)
     else: FR.skipped(site_id, "publisher", "site paused: no publishing")
-    check_index(site, t, get, inspect)
+    check_index(site, t, get, inspect); plan_status.sync(site_id, site)
 
 
 if __name__ == "__main__":

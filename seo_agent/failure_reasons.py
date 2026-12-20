@@ -29,12 +29,13 @@ TASK_LABEL = {
     "keywords": "Keyword research did not finish", "tech_audit": "Website health check did not finish", "report": "The weekly report was not made",
     "orchestrator": "The weekly plan was not made", "technical_fixer": "Website fixes were not applied", "evaluator": "The performance review did not finish",
     "offpage": "Off-site tasks were not created", "strategist": "The strategy update did not finish", "run": "A daily check did not finish",
+    "content_plan": "The content plan was not built", "planner": "The content plan was not built",
 }
 # Dashboard Retry button -> existing /api/content-run command.
-RETRY_COMMAND = {"publisher": "publish", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
+RETRY_COMMAND = {"publisher": "publisher", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
                  "onpage": "onpage", "briefs": "briefs", "keywords": "keywords", "tech_audit": "tech", "report": "report", "orchestrator": "plan",
-                 "technical_fixer": "fixer", "evaluator": "evaluate"}
-CONTENT_RUN_COMMANDS = {"write", "publish", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate"}
+                 "technical_fixer": "fixer", "evaluator": "evaluate", "content_plan": "contentplan", "planner": "contentplan"}
+CONTENT_RUN_COMMANDS = {"write", "publish", "publisher", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate", "contentplan"}
 
 
 def base_task(task): return str(task or "").split(":", 1)[0]

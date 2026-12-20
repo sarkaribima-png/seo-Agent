@@ -4,6 +4,7 @@ import os, re, io, sys, json, base64, html as htmlmod, datetime as dt
 import requests
 from . import sb
 from . import failure_reasons as FR
+from . import draft_gates, plan_status
 from .humanize import RULES, lint, plain
 
 TARGET_GRADE = float(os.environ.get("READABILITY_TARGET", "5.5"))
@@ -342,6 +343,9 @@ def write_one(site, idea, w):
     row = {"site_id": site["id"], "idea_id": idea["id"], "title": title, "slug": slug, "html": body, "meta_title": mt, "meta_description": md,
            "target_words": idea.get("word_count"), "words": best["words"], "grade": best["grade"], "issues": best["issues"] + ([note] if note else []),
            "images": imgs, "wp_post_id": wp_id, "status": "draft"}
+    try: res = draft_gates.check_post(site, row)
+    except Exception as e: res = {"ok": False, "reasons": ["The quality check could not run (" + str(e)[:80] + "), so a person must look at this draft."]}   # fail closed
+    if not res["ok"]: row["status"] = "needs_changes"; row["issues"] = row["issues"] + [draft_gates.needs_changes_note(res)]
     sb.insert("content_posts", [row]); return row
 
 
@@ -352,13 +356,18 @@ def write(site_id):
     ideas = sb.select("content_ideas", site_id=f"eq.{site_id}", status="eq.approved", attempts="lt.2", order="decided_at.asc", limit=str(MAX_DRAFTS))
     if not ideas: return FR.waiting(site_id, "content", "no approved ideas waiting")
     for idea in ideas:
-        sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafting", "attempts": (idea.get("attempts") or 0) + 1})
+        tries = (idea.get("attempts") or 0) + 1
+        sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafting", "attempts": tries})
+        plan_status.mark_idea(idea["id"], "drafting")
         try:
             row = write_one(site, idea, w)
             sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafted", "error": None})
+            plan_status.mark_idea(idea["id"], "in_review", next((i for i in row["issues"] if str(i).startswith("Needs changes")), None), force=True)
             print("draft ready:", row["title"], "| grade", row["grade"], "| words", row["words"], "| issues", row["issues"])
         except Exception as e:
             sb.update("content_ideas", {"id": idea["id"]}, {"status": "approved", "error": str(e)[:300]}); print("FAILED", idea["title"], e)
+            if tries >= 2: plan_status.mark_idea(idea["id"], "failed", plan_status.plain_reason(e))   # no more automatic tries
+            else: plan_status.mark_idea(idea["id"], "approved", force=True)                              # will be tried again at the next run
 
 
 def live_check(p, url, static=False):
@@ -381,7 +390,7 @@ def publish_one(site, w, p):
     if getattr(w, "static", False):
         url, notes = w.publish_post(p)
         sb.update("content_posts", {"id": p["id"]}, {"status": "published", "published_at": dt.datetime.now(dt.timezone.utc).isoformat(), "publish_url": url, "issues": (p.get("issues") or []) + notes})
-        if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"})
+        if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"}); plan_status.mark_idea(p["idea_id"], "published")
         print("published:", p["title"], url, notes); live_check(p, url, static=True); return url
     if os.environ.get("FEATURED_REQUIRED", "1") == "1":
         fm = requests.get(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, params={"context": "edit", "_fields": "featured_media"}, timeout=30).json().get("featured_media")
@@ -389,7 +398,7 @@ def publish_one(site, w, p):
             sb.update("content_posts", {"id": p["id"]}, {"error": "Featured image missing. Add it in WordPress; the post will publish at the next run."}); print("skipped, no featured image:", p["title"]); return None
     r = requests.post(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, json={"status": "publish"}, timeout=60); r.raise_for_status()
     sb.update("content_posts", {"id": p["id"]}, {"status": "published", "published_at": dt.datetime.now(dt.timezone.utc).isoformat(), "publish_url": r.json().get("link")})
-    if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"})
+    if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"}); plan_status.mark_idea(p["idea_id"], "published")
     print("published:", p["title"], r.json().get("link")); live_check(p, r.json().get("link")); return r.json().get("link")
 
 
@@ -402,12 +411,17 @@ def publish(site_id):
     room = int(1 if site.get("posts_per_day") is None else site["posts_per_day"]) - done
     if room <= 0: return FR.waiting(site_id, "content", "daily post limit reached")
     for p in sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.approved", order="approved_at.asc", limit=str(room)):
-        if site.get("reviewer_required") and not p.get("reviewed_at"): FR.waiting(site_id, f"content:post:{p['id']}", "skipped, not reviewed yet: " + str(p["title"]), {"title": p.get("title")}); continue
+        if (site.get("reviewer_required") or site.get("profile") == "medical") and not p.get("reviewed_at"): FR.waiting(site_id, f"content:post:{p['id']}", "skipped, not reviewed yet: " + str(p["title"]), {"title": p.get("title")}); continue
         probs = lint(p["html"], site.get("banned_terms") or [], site.get("profile") == "medical")
-        if probs: sb.update("content_posts", {"id": p["id"]}, {"status": "draft", "issues": probs}); print("sent back:", p["title"], probs); continue
+        if probs:
+            sb.update("content_posts", {"id": p["id"]}, {"status": "needs_changes", "issues": ["Needs changes: " + "; ".join(probs)[:900]]}); print("sent back:", p["title"], probs)
+            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "in_review", "Needs changes: " + "; ".join(probs)[:250], force=True)
+            continue
         try: publish_one(site, w, p)
         except Exception as e:
-            sb.update("content_posts", {"id": p["id"]}, {"error": str(e)[:300]}); print("PUBLISH FAILED", p["title"], e); FR.fail(site_id, f"content:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")})
+            sb.update("content_posts", {"id": p["id"]}, {"error": str(e)[:300]}); print("PUBLISH FAILED", p["title"], e)
+            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "failed", plan_status.plain_reason(e))
+            FR.fail(site_id, f"content:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")})
 
 
 if __name__ == "__main__":

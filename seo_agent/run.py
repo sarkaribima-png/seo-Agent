@@ -14,6 +14,10 @@ def site_ids(arg, kinds=None):
     s = sites()
     if arg != "all" and arg not in s: raise SystemExit(f"unknown or inactive site: {arg}")
     return [i for i in s if (arg == i or (arg == "all" and s[i].get("mode") != "paused")) and (not kinds or s[i].get("type", "wordpress") in kinds)]
+def _ctx(sid):
+    """Domain for the plain-English failure text ('... for drashishkhare... .com'). Never raises."""
+    try: return {"domain": (sites().get(sid) or {}).get("domain"), "site_id": sid}
+    except Exception: return {"site_id": sid}
 def each(arg, fn, kinds=None):
     """Run fn(site_id) for one site, or for every active site. One site failing does not stop the others. Each run is logged to agent_runs (never raises)."""
     from .runlog import log_run
@@ -22,7 +26,7 @@ def each(arg, fn, kinds=None):
     for sid in site_ids(arg, kinds):
         print(f"--- {sid} ---"); t0 = time.time(); FR.begin(sid, mod)
         try: fn(sid); log_run(mod, sid, True, time.time() - t0); FR.ok_unless_touched(sid, mod); FR.clear_stale_waiting(sid, mod)
-        except Exception as e: bad += 1; print(f"SITE {sid} FAILED: {e}"); log_run(mod, sid, False, time.time() - t0, str(e)); FR.fail_unless_covered(sid, mod, e)
+        except Exception as e: bad += 1; print(f"SITE {sid} FAILED: {e}"); log_run(mod, sid, False, time.time() - t0, str(e)); FR.fail_unless_covered(sid, mod, e, _ctx(sid))
     if bad: sys.exit(1)
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def ensure_site(site):
@@ -112,7 +116,7 @@ def daily(site_id):
             "reason": p["why"], "status": "pending"}
     if mode == "live" and pid:
         r = w.set_seo(pid, p["title"], p["meta"]); prop.update(status="applied", applied_at=now(), backup_id=r.get("backup_id"))
-    ins = sb.insert("proposals", [prop])[0]
+    ins = (propose.add(prop)[0] if hasattr(propose, "add") else sb.insert("proposals", [prop])[0])   # one open suggestion per page: no pile-up (propose.add)
     db.log_change(c, site_id, t["page"], "title", prop["old"], prop["new"], "applied" if prop["status"] == "applied" else "dry-run", p["why"])
     print(prop["status"], t["page"], "-> proposal", ins.get("id"))
 def audit_all(site_id):

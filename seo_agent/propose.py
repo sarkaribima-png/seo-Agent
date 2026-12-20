@@ -15,3 +15,45 @@ def propose(page, live, queries, feedback=""):
                            messages=[{"role": "user", "content": json.dumps(msg)}])
     t = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
     return json.loads(t[t.index("{"): t.rindex("}") + 1])
+
+
+# ---------- one open suggestion per page and kind ----------
+# Every writer of the proposals table should go through add(): the same page never collects a pile of open ("pending") duplicates.
+#   title_meta, alt_text           one open suggestion per page; a newer, different one replaces the older (the older is marked rejected, not deleted)
+#   tech_fix                       one per page and fix type / code (same rule)
+#   internal_link                  one per page and target URL
+#   anything else (schema, content_add, ...)   only an exact copy is skipped
+def _stable(o):
+    return json.dumps(o, sort_keys=True, ensure_ascii=False, default=str)
+
+def disc(prop):
+    """The part of a proposal that, together with site, page and kind, says 'this is the same suggestion'."""
+    k, n = prop.get("kind"), (prop.get("new") or {})
+    if k in ("title_meta", "alt_text"): return ""
+    if k == "internal_link": return str(n.get("url") or "").rstrip("/").lower()
+    if k == "tech_fix": return f"{n.get('fix_type') or ''}|{n.get('code') or ''}"
+    return _stable(n)
+
+def open_duplicates(prop, store=None):
+    """Open (pending) rows for the same site, page, kind and disc()."""
+    store = store or _sb()
+    rows = store.select("proposals", site_id=f"eq.{prop['site_id']}", page=f"eq.{prop['page']}", kind=f"eq.{prop['kind']}", status="eq.pending", order="id.asc")
+    return [r for r in rows if disc(r) == disc(prop)]
+
+def add(prop, store=None, now=None):
+    """Insert a proposal unless an identical open one exists. Returns (row, action) with action in 'inserted' | 'duplicate' | 'replaced'.
+    Only proposals that are waiting for a person (pending) are compared; auto-approved rows (status 'approved') are inserted as given."""
+    store = store or _sb()
+    if prop.get("status", "pending") != "pending": return store.insert("proposals", [prop])[0], "inserted"
+    dups = open_duplicates(prop, store)
+    if dups and any(_stable(d.get("new")) == _stable(prop.get("new")) for d in dups): return dups[-1], "duplicate"
+    for d in dups:
+        store.update("proposals", {"id": d["id"]}, {"status": "rejected", "decided_by": "auto:dedupe", "decided_at": now or _now(),
+                                                   "reason": ((d.get("reason") or "") + " | Replaced by a newer suggestion for the same page.").strip(" |")[:1500]})
+    return store.insert("proposals", [prop])[0], ("replaced" if dups else "inserted")
+
+def _sb():
+    from . import sb; return sb
+
+def _now():
+    import datetime as dt; return dt.datetime.now(dt.timezone.utc).isoformat()

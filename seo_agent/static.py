@@ -225,6 +225,86 @@ def revert_alt(h, pairs):
     return h, n > 0
 
 
+# ---------- own-address helpers for new posts (pure, tested without a server) ----------
+def bare_host(h): return re.sub(r"^www\.", "", (h or "").strip().lower())
+def host_of(u): return bare_host(urlparse(u if "//" in (u or "") else "//" + (u or "")).netloc.split("@")[-1].split(":")[0])
+RATING_ATTR = re.compile(r'\s(?:itemtype\s*=\s*(["\'])[^"\']*(?:Rating|Review)[^"\']*\1|itemprop\s*=\s*(["\'])(?:aggregateRating|review|reviewRating|ratingValue|reviewCount|ratingCount|bestRating|worstRating)\2)', re.I)
+CANON_TAG = re.compile(r'<link\b(?=[^>]*\brel=["\']canonical["\'])[^>]*>\s*', re.I)
+HREFLANG_TAG = re.compile(r'<link\b(?=[^>]*\brel=["\']alternate["\'])(?=[^>]*\bhreflang=)[^>]*>\s*', re.I)
+LDJSON_TAG = re.compile(r'<script\b[^>]*application/ld\+json[^>]*>.*?</script>\s*', re.S | re.I)
+def _into_head(h, tag):
+    """Insert a tag just before </head> (any letter case); appended at the end when the file has no </head>."""
+    m = list(re.finditer(r"</head\s*>", h, re.I))
+    return h[:m[-1].start()] + tag + "\n" + h[m[-1].start():] if m else h + tag
+def _put_meta(h, attr, name, value, add=True):
+    """Set one <meta {attr}="{name}" content=...>: the first tag gets the value, extra copies are removed, and a missing tag is added when add=True."""
+    rx = _meta_rx(attr, name); tags = rx.findall(h)
+    if tags:
+        h = rx.sub("", h, count=len(tags) - 1) if len(tags) > 1 else h   # drop duplicates, keep the last
+        return rx.sub(lambda m: _set_content(m.group(0), value), h, count=1)
+    return _into_head(h, f'<meta {attr}="{name}" content="{_esc(value)}">') if add else h
+def foreign_hosts(h, own_host, aliases=()):
+    """Hosts the template page declares as its own address (canonical, og:url, twitter:url, hreflang) that are not this site's domain, plus the site's host_aliases."""
+    own = bare_host(own_host); out = {bare_host(a) for a in aliases if a}
+    for m in list(CANON_TAG.finditer(h)) + list(HREFLANG_TAG.finditer(h)) + [x for n in ("og:url",) for x in _meta_rx("property", n).finditer(h)] + list(_meta_rx("name", "twitter:url").finditer(h)):
+        v = _attr(m.group(0), "href") or _attr(m.group(0), "content")
+        if v and re.match(r"(?i)https?://", html.unescape(v)): out.add(host_of(html.unescape(v)))
+    return {x for x in out if x and x != own}
+def swap_host(h, hosts, own_base):
+    """Replace absolute URLs on any of `hosts` by the same path on own_base. Plain-text matches only inside URLs (scheme required)."""
+    if not hosts: return h
+    rx = re.compile(r"https?:(?:\\?/){2}(?:www\.)?(?:%s)(?=[/\"'?#\s<\\]|$)" % "|".join(re.escape(x) for x in sorted(hosts, key=len, reverse=True)), re.I)
+    ob = own_base.rstrip("/")
+    return rx.sub(lambda m: ob.replace("/", "\\/") if "\\/" in m.group(0) else ob, h)
+def strip_rating_markup(h):
+    """Remove Rating / Review structured data (JSON-LD and microdata attributes) from a page that is about to be published."""
+    h = LDJSON_TAG.sub("", h)
+    return RATING_ATTR.sub("", h)
+def pin_post_urls(h, url, own_base, own_host, aliases=(), og_image=None):
+    """Make every self-address in a new post page the post's own URL on the site's real domain, never the template page's (maybe foreign) address.
+    Returns the new HTML. Canonical, og:url and twitter:url = url; hreflang copies of the template are removed; JSON-LD of the template is removed;
+    any other absolute URL on a foreign / alias host is moved to own_base."""
+    hosts = foreign_hosts(h, own_host, aliases)
+    h = HREFLANG_TAG.sub("", h); h = swap_host(h, hosts, own_base)
+    can = f'<link rel="canonical" href="{_esc(url)}">'
+    h = CANON_TAG.sub("", h); h = _into_head(h, can)
+    h = _put_meta(h, "property", "og:url", url, add=True)
+    if _meta_rx("name", "twitter:url").search(h): h = _put_meta(h, "name", "twitter:url", url, add=False)
+    if og_image and _meta_rx("property", "og:image").search(h): h = _put_meta(h, "property", "og:image", og_image, add=False)
+    return h
+def post_jsonld(p, url, date, img=None):
+    """BlogPosting data for a new post. url / @id / mainEntityOfPage all point at the post itself. Never carries rating or review data."""
+    ld = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": (p.get("title") or "")[:110], "datePublished": date, "dateModified": date,
+          "url": url, "mainEntityOfPage": {"@type": "WebPage", "@id": url}, **({"image": img} if img else {})}
+    if _bad_schema(ld): raise RuntimeError("Rating or Review schema is not allowed")
+    return ld
+def check_post_page(h, url, own_host, aliases=()):
+    """Final guard on a built post page. Returns a list of plain problems (empty = fine)."""
+    bad = []; own = bare_host(own_host)
+    cans = [_attr(m.group(0), "href") for m in CANON_TAG.finditer(h)]
+    if len(cans) != 1 or html.unescape(cans[0] or "") != url: bad.append(f"the page address in the page head is {cans or 'missing'}, not {url}")
+    og = [_attr(m.group(0), "content") for m in _meta_rx("property", "og:url").finditer(h)]
+    if len(og) != 1 or html.unescape(og[0] or "") != url: bad.append(f"og:url is {og or 'missing'}, not {url}")
+    lds = [m.group(0) for m in LDJSON_TAG.finditer(h)]
+    for x in lds:
+        inner = re.sub(r"^<script[^>]*>|</script>\s*$", "", x, flags=re.S | re.I)
+        try: d = json.loads(inner)
+        except ValueError: bad.append("structured data is not valid JSON"); continue
+        if _bad_schema(d): bad.append("structured data has rating or review data")
+        for s in _strings_of(d):
+            if re.match(r"(?i)https?://", s) and host_of(s) in {bare_host(a) for a in aliases} and host_of(s) != own: bad.append(f"structured data points at another site: {s}")
+    for a in {bare_host(x) for x in aliases if x} - {own}:
+        if re.search(r"https?:(?:\\?/){2}(?:www\.)?" + re.escape(a), h, re.I): bad.append(f"the page still mentions the other address {a}")
+    if RATING_ATTR.search(h): bad.append("page markup has rating or review data")
+    return bad
+def _strings_of(o):
+    if isinstance(o, str): yield o
+    elif isinstance(o, dict):
+        for v in o.values(): yield from _strings_of(v)
+    elif isinstance(o, list):
+        for v in o: yield from _strings_of(v)
+
+
 # ---------- the client ----------
 class Static(WP):
     static = True
@@ -235,6 +315,9 @@ class Static(WP):
         if not (h and u and pw): raise RuntimeError(f"Add the GitHub secrets {p}_FTP_HOST, {p}_FTP_USER and {p}_FTP_PASSWORD for this site")
         rt = site.get("ftp_root")   # "" or "/" means the FTP user is already inside the web root
         self.root = "/" + ("public_html" if rt is None else rt).strip("/").strip("."); self.r = Remote(site.get("ftp_protocol") or "ftp", h, u, pw, site.get("ftp_port")); self._on = False
+        dom = bare_host((site.get("domain") or "").replace("https://", "").replace("http://", "").split("/")[0])
+        # a new post's own address always uses the site's real domain (site.domain), even if wp_base or the template page point somewhere else
+        self.public_base = self.base if (not dom or bare_host(self.host) == dom) else "https://" + dom
         self.urls = {}; self.blog = (site.get("blog_path") or "blog").strip("/")
         self.aliases = {re.sub(r"^www\.", "", a.strip().lower()) for a in re.split(r"[,\s]+", site.get("host_aliases") or "") if a.strip()}
         self.layout = "file" if site.get("post_layout") == "file" else "dir"; self.ext = re.sub(r"[^a-z0-9]", "", (site.get("post_ext") or "html").lower()) or "html"
@@ -358,7 +441,7 @@ class Static(WP):
         self._save(f, new, enc, h.encode(enc, "replace"), int(time.time() * 1000)); return {"ok": True}
     # -- blog posts
     def upload_image(self, data, name):
-        path = posixpath.join(self.root, self.blog, "images", name); self._rem().write(path, data); return f"{self.base}/{self.blog}/images/{name}"
+        path = posixpath.join(self.root, self.blog, "images", name); self._rem().write(path, data); return f"{self.public_base}/{self.blog}/images/{name}"
 
     # -- blog posts: build a page from one of the site's own pages (its header, footer and styles), upload it, list it
     def _template(self):
@@ -371,7 +454,7 @@ class Static(WP):
         else: f, b = self._file(url); h = self._dec(b)[0]
         return url, re.sub(r"<!--sab:(\d+)-->.*?<!--/sab:\1-->", "", h, flags=re.S)
     def build_post_page(self, p, url):
-        turl, h = self._template()
+        turl, h = self._template(); own_netloc = urlparse(self.public_base).netloc; hosts = foreign_hosts(h, own_netloc, self.aliases)
         def root_rel(m):
             v = m.group(2); u = urlparse(urljoin(turl, v)); return m.group(1) + u.path + (("?" + u.query) if u.query else "") + m.group(3)
         h = re.sub(r"""(\b(?:href|src)=["'])(?!https?:|//|/|#|mailto:|tel:|data:|javascript:)([^"']+)(["'])""", root_rel, h, flags=re.I)
@@ -385,18 +468,18 @@ class Static(WP):
             m = re.search(r"(<main\b[^>]*>).*?(</main>)", h, re.S | re.I) or re.search(r"(<article\b[^>]*>).*?(</article>)", h, re.S | re.I)
             if not m: raise RuntimeError(f"The template page {turl} has no <main> or <article>. Put <!--SAB-CONTENT--><!--/SAB-CONTENT--> where post text should go, or set another template page for this site.")
             h = h[:m.start()] + m.group(1) + inner + m.group(2) + h[m.end():]
-        meta = p.get("meta_description") or ""; _, h = new_seo(h, p.get("meta_title") or p["title"], meta)
-        h = re.sub(r'<script[^>]+application/ld\+json[^>]*>.*?</script>', "", h, flags=re.S | re.I)
-        can = f'<link rel="canonical" href="{_esc(url)}">'
-        h = re.sub(r'<link\b[^>]*rel=["\']canonical["\'][^>]*>', can, h, count=1, flags=re.I) if re.search(r'rel=["\']canonical["\']', h, re.I) else h.replace("</head>", can + "\n</head>", 1)
-        h = re.sub(r'(<meta\b[^>]*property=["\']og:url["\'][^>]*content=)(["\']).*?\2', lambda m: f'{m.group(1)}"{_esc(url)}"', h, flags=re.I)
-        if imgs: h = re.sub(r'(<meta\b[^>]*property=["\']og:image["\'][^>]*content=)(["\']).*?\2', lambda m: f'{m.group(1)}"{_esc(imgs[0]["url"])}"', h, flags=re.I)
-        ld = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": p["title"][:110], "datePublished": date, "mainEntityOfPage": url, **({"image": imgs[0]["url"]} if imgs else {})}
-        return h.replace("</head>", '<script type="application/ld+json">' + json.dumps(ld, ensure_ascii=False) + "</script>\n</head>", 1)
+        meta = p.get("meta_description") or ""; title = p.get("meta_title") or p["title"]; _, h = new_seo(h, title, meta)
+        if not TITLE.search(h): h = _into_head(h, f"<title>{_esc(title)}</title>")
+        h = strip_rating_markup(h)   # template JSON-LD and Review / Rating microdata never reach a new post
+        h = pin_post_urls(h, url, self.public_base, own_netloc, hosts, imgs[0]["url"] if imgs else None)
+        h = _into_head(h, '<script type="application/ld+json">' + json.dumps(post_jsonld(p, url, date, imgs[0]["url"] if imgs else None), ensure_ascii=False).replace("</", "<\\/") + "</script>")
+        bad = check_post_page(h, url, own_netloc, hosts)
+        if bad: raise RuntimeError("The new page was not uploaded because its addresses are wrong: " + "; ".join(bad[:3]))
+        return h
     def post_target(self, slug):
         """(public URL, file path under the web root) of a post, following post_layout and post_ext."""
-        if self.layout == "file": return f"{self.base}/{self.blog}/{slug}.{self.ext}", posixpath.join(self.root, self.blog, f"{slug}.{self.ext}")
-        return f"{self.base}/{self.blog}/{slug}/", posixpath.join(self.root, self.blog, slug, f"index.{self.ext}")
+        if self.layout == "file": return f"{self.public_base}/{self.blog}/{slug}.{self.ext}", posixpath.join(self.root, self.blog, f"{slug}.{self.ext}")
+        return f"{self.public_base}/{self.blog}/{slug}/", posixpath.join(self.root, self.blog, slug, f"index.{self.ext}")
     def _blog_index(self):
         """(path, bytes) of the blog list page: site column blog_index, else index.html / index.php / index.htm in the blog folder; (None, None) if none."""
         r = self._rem(); bi = self.site.get("blog_index")

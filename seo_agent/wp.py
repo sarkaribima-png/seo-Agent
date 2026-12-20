@@ -1,14 +1,28 @@
 import os, re, html, json, requests
-def secret(name):
-    """A GitHub secret by name. Works for any site added later, as long as the secrets are named PREFIX_WP_USER / PREFIX_WP_APP_PASSWORD."""
-    v = os.environ.get(name)
-    if v: return v
+_warned = set()
+def _from_json(name):
+    try: return (json.loads(os.environ.get("SECRETS_JSON") or "{}")).get(name) or None
+    except (ValueError, AttributeError): return None
+def _from_vault(name):
     try:
-        v = (json.loads(os.environ.get("SECRETS_JSON") or "{}")).get(name)
-        if v: return v
-    except ValueError: pass
-    from .vault import from_vault   # last resort: the encrypted vault (saved from the dashboard). Needs SEO_VAULT_KEY; returns None if absent.
-    return from_vault(name)
+        from .vault import from_vault   # the encrypted vault (saved from the dashboard). Needs SEO_VAULT_KEY; returns None if absent or unreadable.
+        return from_vault(name)
+    except Exception: return None
+def secret(name):
+    """A login by name (PREFIX_WP_USER / PREFIX_WP_APP_PASSWORD / PREFIX_FTP_*). Works for any site added later.
+    Order: 1) the vault (what the owner saved in the dashboard, the newest source), 2) the environment, 3) SECRETS_JSON (GitHub secrets).
+    The vault wins so that a login changed in the dashboard is really used; an old GitHub secret with the same name can no longer
+    silently override it. If a vault value is missing or unreadable the older sources still work, so nothing gets worse.
+    Emergency switch: SEO_SECRETS_PREFER=env restores the old order. A note (name only, never a value) is printed when both exist and differ."""
+    old = os.environ.get(name) or _from_json(name)
+    if (os.environ.get("SEO_SECRETS_PREFER") or "").strip().lower() == "env":
+        return old or _from_vault(name)
+    v = _from_vault(name)
+    if v:
+        if old and old != v and name not in _warned:
+            _warned.add(name); print(f"note: {name}: using the login saved in the dashboard; an older GitHub secret with the same name is ignored (you can delete it)")
+        return v
+    return old
 class WP:
     def __init__(self, site):
         p = site.get("secrets_prefix") or site["id"].upper(); self.base = site["wp_base"].rstrip("/")
