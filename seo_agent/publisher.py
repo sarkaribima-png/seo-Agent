@@ -1,10 +1,13 @@
 """Publisher & Indexing agent. Run: python -m seo_agent.publisher <site_id|all>   (hourly from GitHub Actions)
   1. publish: at most `posts_per_day` posts per UTC+5:30 day, only inside the IST publish window, spaced apart, only approved drafts
-     (medical / reviewer sites: reviewed_at must be set) that pass the quality gates. The real WordPress / FTP publish is content.publish_one.
+     (medical / reviewer sites: reviewed_at must be set, i.e. a person read and approved the post) that pass the quality gates. The real WordPress / FTP publish is content.publish_one.
   2. after publish: internal-link proposals in and out (proposals table, human approves), sitemap check, GSC task when it cannot be submitted.
   3. index check at day 1 / 3 / 7 (public fetch + GSC URL Inspection when available, else DATA NOT AVAILABLE). Not indexed after day 7 -> task.
+A post with publish_on (the day the owner chose, India time) never goes out before that day, in the hourly run and with the button alike.
+publish_now() is the "Approve & publish" button: same gates, log and daily cap, it only skips the time window and the spacing. content.publish calls it, so there is one publish path.
+A post that is already live (publish_url is set) and is approved again is an update: it keeps its first date and does not use up the daily cap.
 Nothing here edits a live page except through content.publish_one (already-approved posts) and proposals (pending, need approval)."""
-import os, re, sys, json, datetime as dt
+import os, re, sys, json, time, random, datetime as dt
 from urllib.parse import urlparse
 from . import sb
 from . import failure_reasons as FR
@@ -12,6 +15,7 @@ from . import draft_gates, plan_status
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 UTC = dt.timezone.utc
+CLAIM_MINUTES = 45                                                             # a "Publishing now" note older than this is from a run that died
 MAX_CAP = int(os.environ.get("PUBLISHER_MAX_POSTS_PER_DAY", "5"))            # hard ceiling, whatever the site setting says
 WINDOW = os.environ.get("PUBLISH_WINDOW", "9-21")                             # IST hours "start-end"; sites.publish_window_start/end win
 CHECK_DAYS = (1, 3, 7)
@@ -26,8 +30,13 @@ def day_bounds(d):
 def parse_ts(s):
     if isinstance(s, dt.datetime): return s if s.tzinfo else s.replace(tzinfo=UTC)
     return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).astimezone(UTC)
-def cap_for(site):
-    n = site.get("posts_per_day")
+def owner_settings(site_id):
+    """The owner's own limits (site_settings_owner), or None when there is no row for the site."""
+    try: r = sb.select("site_settings_owner", site_id=f"eq.{site_id}"); return r[0] if r else None
+    except Exception as e: print("owner settings not read:", str(e)[:100]); return None
+def cap_for(site, owner=None):
+    """New posts per day: the owner's setting; without one the older sites.posts_per_day, else 1."""
+    n = owner["posts_per_day_cap"] if owner and owner.get("posts_per_day_cap") is not None else site.get("posts_per_day")
     try: n = 1 if n is None else int(n)
     except (TypeError, ValueError): n = 1
     return max(0, min(n, MAX_CAP))
@@ -42,20 +51,45 @@ def gap_minutes(site, cap):
     a, b = window_for(site); return ((b - a) * 60) // cap if cap > 1 else 0
 
 
+def is_update(p): return bool(p.get("publish_url"))      # live already: publishing it again is an update, not a new post
 def published_today(site_id, t):
-    """Posts that count against today's IST cap: content_posts published inside the IST day (covers posts the old content.publish path published too)."""
+    """Posts that count against today's IST cap: first published inside the IST day. The status is not looked at on purpose:
+    a post that went live today and was then set back to 'approved' for an update still used today's place."""
     lo, hi = day_bounds(ist_day(t))
-    rows = sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.published", published_at=f"gte.{lo.isoformat()}", select="id,published_at")
+    rows = sb.select("content_posts", site_id=f"eq.{site_id}", published_at=f"gte.{lo.isoformat()}", select="id,published_at")
     return [r for r in rows if r.get("published_at") and lo <= parse_ts(r["published_at"]) < hi]
+def go_live_on(p):
+    """The day the owner chose for this post (IST date), or None = as soon as possible."""
+    return dt.date.fromisoformat(str(p["publish_on"])[:10]) if p.get("publish_on") else None
+def is_due(p, t): d = go_live_on(p); return d is None or d <= ist_day(t)
+def due_order(p):
+    """Oldest due day first. A post without a day counts from the day it was approved."""
+    a = parse_ts(p["approved_at"]) if p.get("approved_at") else dt.datetime(1970, 1, 1, tzinfo=UTC); return (go_live_on(p) or ist_day(a), a, p["id"])
+def next_free_day(site_id, want, t, site=None, skip_idea=None):
+    """`want`, or the first day after it (never before today) that still has room within the owner's posts per day and per week."""
+    own = owner_settings(site_id); cap = max(1, cap_for(site or {}, own)); week = max(1, int((own or {}).get("max_posts_per_week") or 7 * cap)); used = {}
+    def add(d): used[d] = used.get(d, 0) + 1
+    for p in sb.select("content_posts", site_id=f"eq.{site_id}"):
+        if p.get("status") == "rejected" or (skip_idea and p.get("idea_id") == skip_idea): continue
+        if p.get("published_at"): add(ist_day(parse_ts(p["published_at"])))
+        elif go_live_on(p): add(go_live_on(p))
+    for i in sb.select("content_plan", site_id=f"eq.{site_id}"):      # topics that are still being written have their day too
+        if i.get("status") in ("approved", "drafting") and i.get("publish_date") and i.get("idea_id") != skip_idea: add(dt.date.fromisoformat(str(i["publish_date"])[:10]))
+    d = max(want, ist_day(t))
+    for _ in range(366):
+        monday = d - dt.timedelta(days=d.weekday())
+        if used.get(d, 0) < cap and sum(used.get(monday + dt.timedelta(days=k), 0) for k in range(7)) < week: return d
+        d += dt.timedelta(days=1)
+    return d
+def being_published(row, t):
+    """True while another run is publishing this post right now."""
+    at = plan_status.claim_time(row); return bool(at and t - at < dt.timedelta(minutes=CLAIM_MINUTES))
 
 
 # ---------- quality gates ----------
-def gates_for(site, p, content):
-    """Every gate returns {ok, detail}. Same rules content.py enforces when it writes a draft (readability, word range, humanizer lint, banned terms)."""
+def text_gates(site, p, content):
+    """The gates that look only at the text. content.write_one runs them on every new draft too, so a post the owner can approve is a post that can go live."""
     medical = site.get("profile") == "medical"; g = {}
-    g["approved"] = {"ok": p.get("status") == "approved", "detail": f"status={p.get('status')}"}
-    need = bool(site.get("reviewer_required") or medical)
-    g["reviewer"] = {"ok": (not need) or bool(p.get("reviewed_at")), "detail": ("reviewed " + str(p.get("reviewed_at"))) if p.get("reviewed_at") else ("reviewer approval missing" if need else "not required")}
     html = p.get("html") or ""; words = len(content.plain(html).split()); tgt = p.get("target_words")
     lo, hi = (int(tgt * 0.85), int(tgt * 1.2)) if tgt else (300, 10 ** 6)
     g["word_count"] = {"ok": lo <= words <= hi, "detail": f"{words} words, allowed {lo} to {hi if tgt else 'any'}"}
@@ -67,13 +101,21 @@ def gates_for(site, p, content):
         if n and n.lower() in text: bad.append(f"competitor name '{n}'")
     if RANKING.search(text): bad.append("ranking or guarantee claim")
     g["claims"] = {"ok": not bad, "detail": "; ".join(bad) or "clean"}
-    if not g["reviewer"]["ok"]: pass   # still waiting for the doctor: the safety checks run again once the doctor has approved, before anything goes live
+    g["content_present"] = {"ok": bool(html.strip() and p.get("title")), "detail": "title and html present" if html.strip() and p.get("title") else "empty title or html"}
+    return g
+def gates_for(site, p, content):
+    """Every gate returns {ok, detail}. text_gates plus: approved, read by a person (medical sites), and the draft checks with the competitor domains from uploads."""
+    medical = site.get("profile") == "medical"; g = {}
+    g["approved"] = {"ok": p.get("status") == "approved", "detail": f"status={p.get('status')}"}
+    need = bool(site.get("reviewer_required") or medical)
+    g["reviewer"] = {"ok": (not need) or bool(p.get("reviewed_at")), "detail": ("reviewed " + str(p.get("reviewed_at"))) if p.get("reviewed_at") else ("reviewer approval missing" if need else "not required")}
+    g.update(text_gates(site, p, content))
+    if not g["reviewer"]["ok"]: pass   # nobody has read and approved it yet: the safety checks run once that is done, before anything goes live
     else:
       try:   # same checks the draft went through, plus the competitor domains from uploads (competitors, claims, links; length and disclaimer gates were applied when the draft was made)
         dg = draft_gates.check_post(site, p); keep = {k: v for k, v in dg["gates"].items() if k in ("competitors", "claims", "links")}
         g["draft_quality"] = {"ok": all(v["ok"] for v in keep.values()), "detail": " ".join(v["detail"] for v in keep.values() if not v["ok"]) or "clean"}
       except Exception as e: g["draft_quality"] = {"ok": False, "detail": "The quality check could not run (" + str(e)[:80] + ")."}
-    g["content_present"] = {"ok": bool(html.strip() and p.get("title")), "detail": "title and html present" if html.strip() and p.get("title") else "empty title or html"}
     return g
 def failed(g): return {k: v for k, v in g.items() if not v["ok"]}
 
@@ -208,28 +250,90 @@ def reconcile(site, content, t, get, pid_of):
         if new: print("logged earlier publish:", p["title"]); after_publish(site, row, p, p["publish_url"], t, get, pid_of)
 
 
-def publish_site(site, w, content, t, get=fetch):
-    sid = site["id"]; cap = cap_for(site); done = published_today(sid, t)
-    if len(done) >= cap: return FR.waiting(sid, "publisher", f"cap reached: {len(done)}/{cap} for IST day {ist_day(t)}")
-    if not in_window(t, site): return FR.waiting(sid, "publisher", f"outside publish window {window_for(site)} IST")
-    gap = gap_minutes(site, cap)
-    if done and gap and t - max(parse_ts(r["published_at"]) for r in done) < dt.timedelta(minutes=gap): return FR.waiting(sid, "publisher", f"spacing: next post at least {gap} min after the last one")
-    pid_of = getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None)
-    for p in sb.select("content_posts", site_id=f"eq.{sid}", status="eq.approved", order="approved_at.asc", limit="20"):
+def release(p, error=None):
+    """Give a claimed post back (only if it is still waiting): clears 'Publishing now', or leaves the plain reason why it did not go live."""
+    try: sb.update("content_posts", {"id": p["id"], "status": "approved"}, {"error": error and str(error)[:300]})
+    except Exception as e: print("post note not saved:", str(e)[:100])
+
+
+def send_back(site, p, bad):
+    """A gate failed right before going live. A new post -> needs_changes. A post that is already live stays 'published': its page was not touched."""
+    msgs = [f"publisher gate {k}: {v['detail']}" for k, v in bad.items()]
+    why = "Needs changes: " + " ".join(dict.fromkeys(draft_gates.plain_gate(k, v["detail"]) for k, v in bad.items()))[:850]
+    if is_update(p): why += " The page that is live now was left as it is."
+    sb.update("content_posts", {"id": p["id"]}, {"status": "published" if is_update(p) else "needs_changes", "error": None,
+              "issues": [i for i in (p.get("issues") or []) if not str(i).startswith(("publisher gate", "Needs changes"))] + [why] + msgs}); print("blocked:", p["title"], msgs)
+    if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "in_review", why[:300], force=True)
+    FR.fail(site["id"], f"publisher:post:{p['id']}", "; ".join(msgs), {"title": p.get("title")})
+
+
+def take(site, p, cap, t):
+    """Reserve the post for this run -> its fresh row. None = this post is not free (another run has it, or the owner took it back). False = no place left today for a new post.
+    The hourly run and the button can overlap, so after our claim is visible we count again: every OTHER claim plus what is live today. Order matters: claims first, then live posts,
+    because a run that finishes in between moves from the first group to the second. Two runs that see each other both step back, wait a random moment and try again."""
+    for n in range(4):
+        if being_published(p, t): return None
+        got = plan_status.claim("content_posts", p, plan_status.claim_note("Publishing", now_utc()))
+        if got is None: return None
+        if is_update(got): return got
+        others = [r for r in sb.select("content_posts", site_id=f"eq.{site['id']}", status="eq.approved") if r["id"] != got["id"] and not is_update(r) and being_published(r, t)]
+        live = len(published_today(site["id"], t))
+        if live + len(others) < cap: return got
+        release(got)
+        if live >= cap: return False
+        time.sleep(random.uniform(0.2, 1.0) * (n + 1)); p = {**got, "error": None}
+    return False
+
+
+def publish_site(site, w, content, t, get=fetch, manual=False):
+    """manual=True: a person asked for it now, so the time window and the spacing do not apply. Gates, log and daily cap always do."""
+    sid = site["id"]; cap = cap_for(site, owner_settings(sid)); done = published_today(sid, t); gap = gap_minutes(site, cap); open_now = manual or in_window(t, site); hold = None
+    if cap <= 0: hold = "posts per day is set to 0"
+    elif len(done) >= cap: hold = f"cap reached: {len(done)}/{cap} for IST day {ist_day(t)}"
+    elif not open_now: hold = f"outside publish window {window_for(site)} IST"
+    elif not manual and done and gap and t - max(parse_ts(r["published_at"]) for r in done) < dt.timedelta(minutes=gap): hold = f"spacing: next post at least {gap} min after the last one"
+    posts = sb.select("content_posts", site_id=f"eq.{sid}", status="eq.approved", order="approved_at.asc", limit="500")
+    for p in posts:
+        if not is_due(p, t): FR.waiting(sid, f"publisher:post:{p['id']}", f"goes live on {go_live_on(p)}", {"title": p.get("title")})
+    posts = sorted((p for p in posts if is_due(p, t)), key=due_order)
+    updates = [p for p in posts if is_update(p)]; new = [p for p in posts if not is_update(p)]
+    if hold and (new or not updates): FR.waiting(sid, "publisher", hold)
+    if not open_now: return
+    room = 0 if hold else (cap - len(done) if manual else 1)      # the hourly run publishes one new post at a time: this is what spaces them out
+    pid_of = getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None); errors = []
+    for p in updates + new:
+        fresh = not is_update(p)
+        if fresh and room <= 0:
+            if manual and not hold: FR.waiting(sid, "publisher", f"cap reached: {cap}/{cap} for IST day {ist_day(t)}")
+            break
         g = gates_for(site, p, content); bad = failed(g)
-        if bad.get("reviewer") and len(bad) == 1:
-            FR.waiting(sid, f"publisher:post:{p['id']}", "waiting for reviewer: " + str(p["title"]), {"title": p.get("title"), "reviewer_name": site.get("reviewer_name")}); continue
-        if bad:
-            msgs = [f"publisher gate {k}: {v['detail']}" for k, v in bad.items()]
-            plain_msgs = "Needs changes: " + " ".join(draft_gates.plain_gate(k, v["detail"]) for k, v in bad.items())[:850]
-            sb.update("content_posts", {"id": p["id"]}, {"status": "needs_changes" if set(bad) == {"draft_quality"} else "draft", "issues": [i for i in (p.get("issues") or []) if not str(i).startswith(("publisher gate", "Needs changes"))] + [plain_msgs] + msgs}); print("blocked:", p["title"], msgs)
-            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "in_review", plain_msgs[:300], force=True)
-            FR.fail(sid, f"publisher:post:{p['id']}", "; ".join(msgs), {"title": p.get("title")}); continue
+        if bad.get("reviewer"): FR.waiting(sid, f"publisher:post:{p['id']}", "waiting for reviewer: " + str(p["title"]), {"title": p.get("title")}); continue
+        if bad: send_back(site, p, bad); continue
+        got = take(site, p, cap, t)
+        if got is False: print("another run is using the last place for today"); break
+        if got is None: print("left alone (another run has it, or it was taken back):", p["title"]); continue
+        if not is_due(got, t): release(got); print("moved to a later day:", p["title"]); continue
+        if any(got.get(k) != p.get(k) for k in ("html", "title", "meta_title", "meta_description", "reviewed_at")):      # edited since we read it
+            g = gates_for(site, got, content); bad = failed(g)
+            if bad: release(got); print("changed meanwhile, next run looks at it again:", p["title"]); continue
+        p = got
         try: url = content.publish_one(site, w, p)
-        except Exception as e: FR.fail(sid, f"publisher:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")}); raise
-        if not url: FR.waiting(sid, f"publisher:post:{p['id']}", "not published (publish_one skipped it): " + str(p["title"]), {"title": p.get("title")}); continue
-        row, _ = log_row(sid, p, url, t, g); print("published:", p["title"], url); FR.ok(sid, f"publisher:post:{p['id']}"); after_publish(site, row, p, url, t, get, pid_of)
-        return   # one post per run: this is what spaces the posts out
+        except Exception as e:
+            FR.fail(sid, f"publisher:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")})
+            release(p, plan_status.plain_reason(e)); errors.append(e); print("PUBLISH FAILED", p["title"], FR.redact(e, 200))
+            if len(errors) >= 2: break      # twice in a row: the site is the problem, not the post
+            continue      # one post that cannot go live must not hold up the ones behind it
+        if not url:
+            FR.fail(sid, f"publisher:post:{p['id']}", "Featured image missing: " + str(p["title"]), {"title": p.get("title")}); release(p, FR.explain("Featured image missing", {"title": p.get("title")})[1]); continue
+        first = published_at_of(p["id"]) or t; row, logged = log_row(sid, p, url, first, g); print("published:" if fresh else "updated:", p["title"], url); FR.ok(sid, f"publisher:post:{p['id']}")
+        if not logged: sb.update("publish_log", {"id": row["id"]}, {"gates": g, "url": url})
+        if fresh or logged: after_publish(site, row, p, url, t, get, pid_of)
+        if fresh: room -= 1
+    if errors: raise errors[0]
+
+
+def published_at_of(post_id):
+    r = sb.select("content_posts", id=f"eq.{post_id}", select="id,published_at"); return parse_ts(r[0]["published_at"]) if r and r[0].get("published_at") else None
 
 
 def check_index(site, t, get=fetch, inspect=gsc_inspect):
@@ -253,18 +357,32 @@ def check_index(site, t, get=fetch, inspect=gsc_inspect):
             task(site, r["url"], "manual_index_check", "Check indexing by hand (GSC data not available)", advice(site, r["url"], status, ev), ev, "Low", "owner")
 
 
+def _publish(site_id, cfg, site, t, get, manual):
+    from . import wp, content
+    if site.get("mode") == "paused": return FR.skipped(site_id, "publisher", "site paused: no publishing")
+    w = wp.client(cfg); reconcile(site, content, t, get, getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None))
+    publish_site(site, w, content, t, get, manual)
+
+
+def publish_now(site_id, t=None, get=fetch):
+    """The owner pressed the button (or the evening run): publish approved posts now, up to today's cap, through the same path as the hourly run."""
+    from . import run as R
+    cfg = R.sites()[site_id]; site = {**cfg, **R.ensure_site(cfg)}
+    try: _publish(site_id, cfg, site, t or now_utc(), get, True)
+    finally: plan_status.sync(site_id, site); FR.close_finished(site_id)
+
+
 def run_site(site_id, t=None, get=fetch, inspect=gsc_inspect):
-    from . import run as R, wp, content
+    from . import run as R, content
     t = t or now_utc(); cfg = R.sites()[site_id]; site = {**cfg, **R.ensure_site(cfg)}
-    plan_status.sync(site_id, site)   # plan items follow the real state (approved posts show as scheduled)
-    if site.get("mode") != "paused":
-        if not hasattr(content, "publish_one"): raise RuntimeError("content.py needs publish_one(); apply agents2/publisher/PATCHES.md first")
-        w = wp.client(cfg); reconcile(site, content, t, get, getattr(w, "pid", lambda u: None) if getattr(w, "static", False) else (lambda u: None))
-        publish_site(site, w, content, t, get)
-    else: FR.skipped(site_id, "publisher", "site paused: no publishing")
-    check_index(site, t, get, inspect); plan_status.sync(site_id, site)
+    content.recover_topics(site_id, t)        # topics left in 'drafting' by a run that died
+    plan_status.sync(site_id, site)           # plan items follow the real state (approved posts show as scheduled)
+    try: _publish(site_id, cfg, site, t, get, False)
+    finally: plan_status.sync(site_id, site); FR.close_finished(site_id)
+    check_index(site, t, get, inspect)
 
 
 if __name__ == "__main__":
     from . import run as _r
-    _r.each(sys.argv[1], run_site, kinds=("wordpress", "static", "html"))
+    from . import publisher as _p      # the imported copy, so its tasks are stored under 'publisher' and not '__main__'
+    _r.each(sys.argv[1], _p.run_site, kinds=("wordpress", "static", "html"))

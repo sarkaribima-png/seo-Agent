@@ -14,7 +14,7 @@ only offers through "Copy details for my web helper".
 Writers (never raise, never block the real work):
     fail(site, task, exc)  waiting(site, task, text)  skipped(site, task, text)  ok(site, task)  ok_unless_touched(site, task)
 Every writer dedups: the hourly publisher does not add a new row while the latest row has the same state + code (within 6 hours)."""
-import re, datetime as dt
+import re, sys, datetime as dt
 from . import sb
 
 STATES = ("ok", "waiting", "failed", "skipped")
@@ -29,16 +29,21 @@ TASK_LABEL = {
     "keywords": "Keyword research did not finish", "tech_audit": "Website health check did not finish", "report": "The weekly report was not made",
     "orchestrator": "The weekly plan was not made", "technical_fixer": "Website fixes were not applied", "evaluator": "The performance review did not finish",
     "offpage": "Off-site tasks were not created", "strategist": "The strategy update did not finish", "run": "A daily check did not finish",
+    "content_make": "Your posts were not prepared", "draft": "A written post needs changes", "pictures": "A post has no pictures",
     "content_plan": "The content plan was not built", "planner": "The content plan was not built",
 }
 # Dashboard Retry button -> existing /api/content-run command.
-RETRY_COMMAND = {"publisher": "publisher", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
+RETRY_COMMAND = {"content_make": "make", "publisher": "publisher", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
                  "onpage": "onpage", "briefs": "briefs", "keywords": "keywords", "tech_audit": "tech", "report": "report", "orchestrator": "plan",
                  "technical_fixer": "fixer", "evaluator": "evaluate", "content_plan": "contentplan", "planner": "contentplan"}
-CONTENT_RUN_COMMANDS = {"write", "publish", "publisher", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate", "contentplan"}
+CONTENT_RUN_COMMANDS = {"make", "write", "publish", "publisher", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate", "contentplan"}
 
 
 def base_task(task): return str(task or "").split(":", 1)[0]
+def real_task(task):
+    """`python -m seo_agent.content` runs the file under the name '__main__', and run.each() passes that on. Turn it back into the module name, or the owner sees 'A task did not finish'."""
+    if task != "__main__": return task
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None); return (getattr(spec, "name", None) or task).rsplit(".", 1)[-1]
 def label_for(task): return TASK_LABEL.get(base_task(task), "A task did not finish")
 def retry_for(task):
     c = RETRY_COMMAND.get(base_task(task)); return c if c in CONTENT_RUN_COMMANDS else None
@@ -68,8 +73,10 @@ def _hours(m):
     except Exception: a, b = 9, 21
     f = lambda h: f"{(h % 12) or 12} {'AM' if h % 24 < 12 else 'PM'}"
     return f"{f(a)} and {f(b)} India time"
-def _reviewer(ctx): return (ctx or {}).get("reviewer_name") or "the reviewer"
-def _title(ctx): return f"“{ctx['title']}”" if (ctx or {}).get("title") else "A post"
+def _day(s):
+    try: d = dt.date.fromisoformat(s); return f"{d.day} {d.strftime('%B %Y')}"
+    except ValueError: return s
+def _title(ctx, other="A post"): return f"“{ctx['title']}”" if (ctx or {}).get("title") else other
 
 
 # ---------- the catalogue ----------
@@ -78,6 +85,22 @@ def _R(code, state, rx, plain, fix, tech=None): return (code, state, re.compile(
 _const = lambda s: (lambda m, c: s)
 
 RULES = [
+    # --- one post or topic that stopped (these carry another reason inside, so they come first) ----------------------------------------
+    _R("TOPIC_STOPPED", "failed", r"topic stopped after (\d+) tries: (.*)",
+       lambda m, c: f"{_title(c, 'A topic')} could not be written after {m.group(1)} tries. Last problem: {explain_full(m.group(2), c)['plain']}", lambda m, c: explain_full(m.group(2), c)["fix"] if explain_full(m.group(2), c)["code"] != UNKNOWN else "Press Retry to try once more.",
+       lambda m, t, c: redact(m.group(2), 300)),
+    _R("RUN_CUT_OFF", "failed", r"the writing run was cut off",
+       lambda m, c: "The writing stopped half-way (the run was cut off).", lambda m, c: "Press Retry to write it again.", None),
+    _R("PREPARE_CUT_OFF", "failed", r"preparing the posts was cut off",
+       lambda m, c: "Preparing your posts stopped half-way. Posts that were finished are kept.", lambda m, c: "Press Retry to prepare the rest.", None),
+    _R("DRAFT_NEEDS_CHANGES", "failed", r"draft needs changes: (.*)",
+       lambda m, c: f"{_title(c)} was written but did not pass our checks. {redact(m.group(1), 400)}", lambda m, c: "Open the post and choose Rewrite. A new version is written for you.",
+       lambda m, t, c: redact(m.group(1), 300)),
+    _R("POST_NO_PICTURES", "failed", r"written without pictures",
+       lambda m, c: "The post was written without pictures" + (f": {_title(c)}." if (c or {}).get("title") else "."), lambda m, c: "You can publish it as it is. If you want pictures, choose Rewrite on the post.",
+       lambda m, t, c: redact(t, 300)),
+    _R("WP_DRAFT_MISSING", "failed", r"WordPress draft of this post is missing",
+       lambda m, c: f"{_title(c)} could not go live because its draft no longer exists in WordPress.", lambda m, c: "Open the post and choose Rewrite. A new draft is made for you.", None),
     # --- skipped by design: Waiting, never Failed ---------------------------------------------------------------------------------
     _R("OUTSIDE_WINDOW", "waiting", r"outside publish window\D*(\d+)\D+(\d+)",
        lambda m, c: f"Posts only go live between {_hours(m)}, and it is outside that time now.", lambda m, c: "Nothing to do. It will go out by itself at the next open time slot."),
@@ -86,7 +109,21 @@ RULES = [
     _R("SPACING", "waiting", r"spacing: next post at least (\d+) min",
        lambda m, c: f"A post went live a short while ago. Posts are spaced at least {m.group(1)} minutes apart.", lambda m, c: "Nothing to do. The next one goes out automatically."),
     _R("REVIEW_PENDING", "waiting", r"waiting for reviewer|not reviewed yet|reviewer approval (?:missing|pending)|Mark as reviewed|needs? (?:the )?reviewer",
-       lambda m, c: f"{_title(c)} is waiting for {_reviewer(c)} to review and approve it. Medical posts are never published without that.", lambda m, c: f"Ask {_reviewer(c)} to open the post and mark it as reviewed. It publishes after that."),
+       lambda m, c: f"{_title(c)} is waiting for you to read and approve it. Health posts are never published without that.", lambda m, c: "Open the post, read it and choose Approve & publish. It goes live after that."),
+    _R("GOES_LIVE_ON", "waiting", r"goes live on (\d{4}-\d\d-\d\d)",
+       lambda m, c: f"{_title(c)} goes live on {_day(m.group(1))}.", lambda m, c: "Nothing to do. You can change the date on the post."),
+    _R("PREPARING", "waiting", r"preparing posts: (\d+) of (\d+) ready",
+       lambda m, c: f"Your posts are being prepared: {m.group(1)} of {m.group(2)} ready.", lambda m, c: "Nothing to do. This takes a few minutes for each post."),
+    _R("ENOUGH_TO_READ", "waiting", r"enough posts: (\d+) of (\d+)",
+       lambda m, c: f"{m.group(1)} post(s) are already waiting for you or being written, and you asked for {m.group(2)}.", lambda m, c: "Read and approve the posts that are ready, or raise the number of posts, then press Prepare my posts."),
+    _R("NO_NEW_TOPIC", "waiting", r"no new topic to write about",
+       lambda m, c: "No new topic was found for a post.", lambda m, c: "Add more files, or change the focus words, then press Prepare my posts."),
+    _R("PUBLISHING_OFF", "waiting", r"posts per day is set to 0",
+       lambda m, c: "Publishing is switched off for this site, because the number of posts per day is set to 0.", lambda m, c: "Set posts per day to 1 or more in settings. Approved posts go out after that."),
+    _R("WRITING_INTERRUPTED", "waiting", r"writing was interrupted",
+       lambda m, c: f"The writing of {_title(c, 'a post')} stopped half-way. It will be written again at the next run.", lambda m, c: "Nothing to do. To start sooner, press Write."),
+    _R("TOPICS_IN_LINE", "waiting", r"(\d+) more approved topics? in line",
+       lambda m, c: f"{m.group(1)} more approved topic(s) are in line. Only a few posts are written in each run.", lambda m, c: "Nothing to do. They are written in the next runs."),
     _R("NO_APPROVED_IDEAS", "waiting", r"no approved ideas waiting",
        lambda m, c: "There is no approved topic to write about yet.", lambda m, c: "Open the Weekly plan and approve a topic. The next post is written after that."),
     _R("SITE_PAUSED", "skipped", r"site paused|paused: no publishing",
@@ -186,7 +223,7 @@ RULES = [
 
     # --- publishing quality gates ------------------------------------------------------------------------------------------------
     _R("QUALITY_CHECK_FAILED", "failed", r"publisher gate (\w+)",
-       lambda m, c: f"{_title(c)} did not pass an automatic quality check and was sent back to draft.", lambda m, c: "Open the post, fix the point shown in its notes, and approve it again.",
+       lambda m, c: f"{_title(c)} did not pass an automatic quality check, so it was not published.", lambda m, c: "Open the post to see what is wrong, then choose Rewrite.",
        lambda m, t, c: redact(t, 240)),
     _R("SAFETY_REFUSED", "failed", r"RISKY fix was auto-approved|banned term|competitor name|ranking or guarantee claim|Rating or Review schema",
        lambda m, c: "The agent stopped a change because it broke a safety rule for this site.", lambda m, c: "Nothing was changed. Open the item and edit the wording or choose a different fix.", lambda m, t, c: redact(t, 200)),
@@ -252,6 +289,7 @@ def latest(site_id, task, store=sb):
 def record(site_id, task, state, x=None, *, ctx=None, store=sb, now=None):
     """Insert one task_status row. Returns the row dict, None when deduped, False when it could not be saved. Never raises.
     The catalogue is the authority: a message it knows as waiting/skipped is stored that way even if the caller said 'failed'."""
+    task = real_task(task)
     try:
         if state not in STATES: state = "failed"
         if state == "ok": r = Reason(code="OK", plain="", fix="", tech="")
@@ -280,6 +318,7 @@ def fail(site_id, task, x, ctx=None, store=sb):
     return r
 def fail_unless_covered(site_id, task, x, ctx=None, store=sb):
     """run.each() uses this: a per-item failure (task 'publisher:post:12') already explained the run, so no second card for the same module."""
+    task = real_task(task)
     if (site_id, base_task(task)) in _covered: return None
     return fail(site_id, task, x, ctx, store)
 def waiting(site_id, task, text, ctx=None, store=sb, echo=True):
@@ -292,20 +331,48 @@ def skipped(site_id, task, text, ctx=None, store=sb, echo=True):
 def ok(site_id, task, store=sb): return record(site_id, task, "ok", store=store)
 def ok_unless_touched(site_id, task, store=sb):
     """Called by run.each() after a clean run: records ok unless this run already stored a waiting/skipped/failed note for the task."""
+    task = real_task(task)
     if (site_id, task) in _touched: return None
     return record(site_id, task, "ok", store=store)
+def handled(site_id, task):
+    """The task wrote its own row already: run.each() adds neither an ok nor a second failure."""
+    _touched.add((site_id, task)); _covered.add((site_id, base_task(task)))
 def begin(site_id, task):
     """Start of one site's run: forget what an earlier run in this process touched."""
-    b = base_task(task)
+    b = base_task(real_task(task))
     for k in [k for k in _touched | _covered if k[0] == site_id and base_task(k[1]) == b]: _touched.discard(k); _covered.discard(k)
 def clear_stale_waiting(site_id, base, store=sb):
     """After a clean run: per-item 'waiting' notes ('publisher:post:12') that this run did not repeat are over (post published, deleted or approved). Writes ok for them."""
+    base = real_task(base)
     try:
         rows = store.select("task_status", site_id=f"eq.{site_id}", task=f"like.{base}:*", order="created_at.desc,id.desc", limit="300"); seen = set(); n = 0
         for r in rows:
             if r["task"] in seen: continue
             seen.add(r["task"])
             if r.get("state") == "waiting" and (site_id, r["task"]) not in _touched and record(site_id, r["task"], "ok", store=store): n += 1
+        return n
+    except Exception as e:
+        print("status not cleaned:", redact(e, 100)); return 0
+
+_ITEM = re.compile(r"^(publisher|content|draft|pictures):(post|topic):(\d+)$")
+def close_finished(site_id, store=sb):
+    """Cards about one post or topic ('publisher:post:12') end when that item is over: published, rejected, rewritten or deleted. Writes ok for them. Never raises."""
+    try:
+        rows = store.select("task_status", site_id=f"eq.{site_id}", order="created_at.desc,id.desc", limit="1000"); seen, open_ = set(), []
+        for r in rows:
+            m = _ITEM.match(str(r.get("task") or ""))
+            if not m or r["task"] in seen: continue
+            seen.add(r["task"])
+            if r.get("state") in ("failed", "waiting"): open_.append((r["task"], m.group(1), m.group(2), int(m.group(3))))
+        if not open_: return 0
+        posts = {p["id"]: p for p in store.select("content_posts", site_id=f"eq.{site_id}", select="id,status,issues")}
+        topics = {i["id"]: i.get("status") for i in store.select("content_ideas", site_id=f"eq.{site_id}", select="id,status")}; n = 0
+        for task, kind, what, i in open_:
+            if what == "topic": over = topics.get(i) not in ("approved", "drafting")
+            else:
+                p = posts.get(i) or {}; st = p.get("status"); blocked = any(str(x).startswith("Needs changes") for x in p.get("issues") or [])
+                over = st in (None, "rejected") or (st == "published" and not (kind == "publisher" and blocked)) or (kind == "draft" and st != "needs_changes")
+            if over and ok(site_id, task, store) is not False: n += 1
         return n
     except Exception as e:
         print("status not cleaned:", redact(e, 100)); return 0

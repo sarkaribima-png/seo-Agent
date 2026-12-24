@@ -21,6 +21,7 @@ MAX_BYTES = 25 * 1024 * 1024
 MAX_ROWS = 50000
 MAX_UNPACKED = 120 * 1024 * 1024
 HEADER_SCAN = 25
+MARKET = ("India", "IN")        # the country the sites sell in (name, code). Rows a file marks as another country are left out.
 FUZZY_MIN = 0.8
 
 # ---------------------------------------------------------------- aliases (normalised header text)
@@ -37,22 +38,25 @@ ALIASES = {
         "top_kw_volume": ["current top keyword volume", "top keyword volume", "top keyword search volume"],
         "top_kw_position": ["current top keyword position", "top keyword position"],
         "page_type": ["page type", "type"],
+        "country": ["current top keyword country", "top keyword country"],
     },
     "keywords": {
         "keyword": ["keyword", "query", "queries", "top queries", "top query", "search term", "search terms", "keyword phrase",
                     "phrase", "term", "keywords"],
-        "volume": ["volume", "search volume", "monthly volume", "monthly search volume", "avg monthly searches",
+        "volume": ["top location s volume", "volume", "search volume", "monthly volume", "monthly search volume", "avg monthly searches",
                    "monthly searches", "searches", "sv"],
         "difficulty": ["kd", "keyword difficulty", "difficulty", "seo difficulty", "sd", "kd percent", "organic difficulty",
                        "difficulty score", "keyword difficulty percent"],
         "position": ["current position", "position", "rank", "ranking", "average position", "avg position", "avg rank",
-                     "current rank", "pos"],
+                     "current rank", "pos", "current average position"],
         "url": ["current url", "url", "ranking url", "page", "landing page", "page url", "top page"],
-        "traffic": ["current organic traffic", "traffic", "organic traffic", "clicks", "est traffic", "estimated traffic"],
+        "traffic": ["top location s traffic", "current organic traffic", "traffic", "organic traffic", "clicks", "est traffic", "estimated traffic"],
         "cpc": ["cpc", "cost per click"],
         "branded": ["branded"], "informational": ["informational"], "commercial": ["commercial"], "transactional": ["transactional"],
         "intent": ["keyword intents", "keyword intent", "intent", "search intent", "intents"],
         "serp_features": ["serp features", "serp features by keyword"],
+        "country": ["country", "country code", "top location code", "top location"],
+        "locations": ["current locations"],
     },
 }
 REQUIRED = {"pages": ["url"], "keywords": ["keyword"]}
@@ -82,6 +86,7 @@ class IngestResult:
     warnings: list = field(default_factory=list)
     total_rows: int = 0
     header_line: int = 1
+    other_country: int = 0                          # rows left out because the file says they are for another country
 
     @property
     def rows_ok(self): return len(self.rows)
@@ -100,6 +105,7 @@ class IngestResult:
             c = Counter(re.sub(r"'[^']*'", "'…'", r["reason"]) for r in self.rejected)
             parts.append(f"{len(self.rejected)} rows skipped: " + "; ".join(f"{n} x {t}" for t, n in c.most_common(3)))
         if self.duplicates: parts.append(f"{self.duplicates} repeated rows merged")
+        if self.other_country: parts.append(f"{self.other_country} rows for other countries left out")
         return ". ".join(parts)
 
 
@@ -325,7 +331,8 @@ def detect_tool(heads):
     n = {norm_header(h) for h in heads}
     sc = {
         "ahrefs": len(n & {"current top keyword", "kd", "current organic traffic", "current position", "current traffic",
-                           "number of keywords", "current number of keywords", "informational", "page type", "serp features"}) + (2 if "current position" in n or "current traffic" in n else 0),
+                           "number of keywords", "current number of keywords", "informational", "page type", "serp features",
+                           "current average position", "top location code", "current locations"}) + (2 if "current position" in n or "current traffic" in n else 0),
         "semrush": len(n & {"search volume", "keyword difficulty", "traffic percent", "traffic cost", "previous position", "position type",
                             "keyword intents", "serp features by keyword", "number of results", "number of keywords", "competition", "trends", "timestamp"}),
         "moz": len(n & {"monthly volume", "organic ctr", "priority", "page authority", "domain authority", "linking domains", "difficulty", "spam score"}),
@@ -346,6 +353,24 @@ def clean_domain(s):
     s = (s or "").strip().lower()
     s = re.sub(r"^[a-z]+://", "", s).split("/")[0].split("?")[0].split("#")[0].split(":")[0]
     return re.sub(r"^www\.", "", s)
+
+
+# Export tools name the file after the site: "example.com-organic-keywords-...csv" (sometimes with an 8-character upload code in front).
+FILE_DOMAIN = re.compile(r"^(?:[0-9a-f]{8}-)?(?:https?_+)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+"
+                         r"(?:com|net|org|info|biz|co|in|io|ai|app|me|clinic|health|care|hospital|doctor|surgery|dental|skin|hair|beauty|online|site|store|shop|uk|us|ae|au|ca|sg|my|de|fr|nz|za|pk|bd|lk|np))"
+                         r"[-_. ]+(?:organic|top|pages?|keywords?|positions?|subdomains?|best|content|site|overview|ranking|semrush|ahrefs)", re.I)
+
+
+def domain_from_filename(name):
+    """'3bd6c79d-example.com-organic-keywords-....csv' -> 'example.com'; '' when the name does not clearly start with a website."""
+    m = FILE_DOMAIN.match(re.split(r"[\\/]", name or "")[-1].strip())
+    return clean_domain(m.group(1)) if m else ""
+
+
+def in_market(country):
+    """An empty country counts as ours: the file simply does not say."""
+    c = (country or "").strip().lower()
+    return not c or c in {m.lower() for m in MARKET}
 
 
 def normalise_url(raw, competitor=""):
@@ -428,6 +453,7 @@ def parse_file(data, filename="", kind=None, competitor=None):
     if not any(any(c for c in r) for r in body): raise IngestError("The file has column names but no data rows. Export the report again and make sure it has results.")
     if len(body) > MAX_ROWS:
         raise IngestError(f"This file has {len(body):,} rows; the limit is {MAX_ROWS:,}. Export the top {MAX_ROWS:,} rows instead.")
+    from_name = "" if comp else domain_from_filename(filename)
     get = lambda r, f: (r[mp[f]] if f in mp and mp[f] < len(r) else "")
     cooked = []
     for off, r in enumerate(body):
@@ -435,10 +461,13 @@ def parse_file(data, filename="", kind=None, competitor=None):
         if not any(c for c in r): continue
         if re.match(r"^(total|grand total|totals|summary)\b", (r[0] if r else "").strip(), re.I): continue
         res.total_rows += 1
-        try: row = (_page_row if kind == "pages" else _kw_row)(r, get, comp, res.source_tool, euro)
+        if kind == "keywords" and not in_market(get(r, "country")): res.other_country += 1; continue
+        try: row = (_page_row if kind == "pages" else _kw_row)(r, get, comp or from_name, res.source_tool, euro)
         except _Bad as b:
             res.rejected.append({"line": line, "reason": str(b), "value": (get(r, REQUIRED[kind][0]) or "")[:80]}); continue
         cooked.append((line, row))
+    if res.other_country and not cooked and not res.rejected:
+        raise IngestError(f"Every row in this file is for another country, not {MARKET[0]}. Export the report for {MARKET[0]} and upload that.")
     if not comp:
         hosts = Counter(clean_domain(urlsplit(row["url"]).netloc) for _, row in cooked if row.get("url"))
         if hosts:
@@ -446,8 +475,12 @@ def parse_file(data, filename="", kind=None, competitor=None):
             res.warnings.append(f"You did not enter a competitor domain, so we used '{comp}' from the page addresses in the file.")
             other = sum(n for h, n in hosts.items() if h != comp)
             if other: res.warnings.append(f"{other} rows have addresses on other websites; they were saved under '{comp}'. Upload them separately if that is wrong.")
+        elif from_name:
+            comp = from_name
+            res.warnings.append(f"You did not enter a competitor domain, so we used '{comp}' from the file name.")
         elif kind == "keywords" or cooked:
             raise IngestError("Tell us which competitor this file is about (for example example.com). The file has no page addresses we can learn it from.")
+    if res.other_country: res.warnings.append(f"{res.other_country} rows are for other countries. They were left out because this site works in {MARKET[0]}.")
     res.competitor = comp
     token = brand_token(comp)
     best = {}
@@ -500,9 +533,10 @@ def _page_row(r, get, comp, tool, euro=False):
     url, err = normalise_url(get(r, "url"), comp)
     if err: raise _Bad(err)
     top = (get(r, "top_keyword") or "").strip() or None
+    here = in_market(get(r, "country"))          # the page is kept, but a top phrase from another country is not demand here
     return {"url": url, "traffic": _num(r, get, "traffic", "Traffic", 0, euro=euro), "keywords_count": _num(r, get, "keywords_count", "Number of keywords", 0, None, True, euro=euro),
-            "top_keyword": top, "top_kw_volume": _num(r, get, "top_kw_volume", "Top keyword volume", 0, None, True, euro=euro),
-            "top_kw_position": _num(r, get, "top_kw_position", "Top keyword position", 0, 1000, euro=euro),
+            "top_keyword": top if here else None, "top_kw_volume": _num(r, get, "top_kw_volume", "Top keyword volume", 0, None, True, euro=euro) if here else None,
+            "top_kw_position": _num(r, get, "top_kw_position", "Top keyword position", 0, 1000, euro=euro) if here else None,
             "page_type": (get(r, "page_type") or "").strip() or None, "source_tool": tool}
 
 
@@ -521,6 +555,9 @@ def _kw_row(r, get, comp, tool, euro=False):
     pos = _num(r, get, "position", "Position", 0, 1000, euro=euro)
     if pos is not None and pos < 1 and pos != 0: raise _Bad(f"Position must be 1 or higher (found {pos})")
     if pos == 0: pos = None            # Semrush/Ahrefs use 0 for "not ranking"
+    locs = _num(r, get, "locations", "Locations", 0, euro=euro); traffic = _num(r, get, "traffic", "Traffic", 0, euro=euro)
+    if (locs or 0) > 1: pos = None     # an average over several countries is not the position in ours
+    if locs == 0: traffic = None       # lost phrase: ranks nowhere now, the traffic in the file is the old one
     kd = _num(r, get, "difficulty", "Difficulty", 0, 100, euro=euro)
     cpc = _num(r, get, "cpc", "CPC", 0, euro=euro)
     intents = infer_intent(k)
@@ -531,7 +568,7 @@ def _kw_row(r, get, comp, tool, euro=False):
         if get(r, f) != "": intents[f] = truthy(get(r, f))
     if not any(intents.values()): intents["informational"] = True    # a plain search phrase; keeps it visible to idea builder
     br = get(r, "branded")
-    return {"keyword": k, "volume": vol, "difficulty": kd, "kd": kd, "cpc": cpc, "position": pos, "traffic": _num(r, get, "traffic", "Traffic", 0, euro=euro),
+    return {"keyword": k, "volume": vol, "difficulty": kd, "kd": kd, "cpc": cpc, "position": pos, "traffic": traffic,
             "url": url, "branded": truthy(br) if br != "" else None, "serp_features": (get(r, "serp_features") or "").strip() or None,
             **intents, "source_tool": tool}
 
@@ -540,6 +577,29 @@ def _kw_row(r, get, comp, tool, euro=False):
 PAGE_COLS = ["url", "traffic", "keywords_count", "top_keyword", "top_kw_volume", "top_kw_position", "page_type", "competitor", "competitor_domain", "source_tool"]
 KW_COLS = ["keyword", "volume", "difficulty", "kd", "cpc", "position", "traffic", "url", "branded", "informational", "commercial", "transactional",
            "serp_features", "competitor", "competitor_domain", "source_tool"]
+
+
+def save_columns(result):
+    """The columns this file really has. Two exports of one site often hold the same phrases with different columns; writing empty values
+    for the missing ones would wipe the difficulty and page address that the other file brought (see keep_known)."""
+    always = {"competitor", "competitor_domain", "source_tool", "keyword", "branded", "informational", "commercial", "transactional"} | ({"url"} if result.kind == "pages" else set())
+    drop = {"position"} if "locations" in result.mapping else set()         # there it is an average over countries: never overwrite a real position with it
+    return [c for c in (PAGE_COLS if result.kind == "pages" else KW_COLS) if c not in drop and (c in always or ("difficulty" if c == "kd" else c) in result.mapping)]
+
+
+def keep_known(result, rows, stored):
+    """Fills columns this file does not have from the rows already stored (`stored`), so a second export adds to the first instead of emptying it."""
+    has = set(save_columns(result)); key = "url" if result.kind == "pages" else "keyword"
+    old = {r.get(key): r for r in stored}
+    return [{c: old[r[key]][c] if c not in has and (old.get(r[key]) or {}).get(c) is not None else v for c, v in r.items()} for r in rows]
+
+
+def _stored(sb, table, site_id, competitor):
+    out = []
+    while True:
+        part = sb.select(table, site_id=f"eq.{site_id}", competitor=f"eq.{competitor}", order="id.asc", limit="1000", offset=str(len(out)))
+        out += part
+        if len(part) < 1000: return out
 
 
 def save(sb, site_id, filename, result=None, error=None, kind=None, competitor=None):
@@ -555,10 +615,11 @@ def save(sb, site_id, filename, result=None, error=None, kind=None, competitor=N
     up = sb.insert("competitor_uploads", [{"site_id": site_id, "kind": result.kind, "filename": filename[:200], "source_tool": result.source_tool,
                                            "rows_ok": 0, "rows_bad": result.rows_bad, "status": "processing", "competitor_domain": result.competitor,
                                            "details": {"mapping": result.mapping, "warnings": result.warnings, "rejected": result.rejected[:100], "columns_seen": result.columns_seen}}])[0]
-    cols, table, on = (PAGE_COLS, "competitor_pages", "site_id,competitor,url") if result.kind == "pages" else (KW_COLS, "competitor_keywords", "site_id,competitor,keyword")
+    table, on = ("competitor_pages", "site_id,competitor,url") if result.kind == "pages" else ("competitor_keywords", "site_id,competitor,keyword")
+    cols = PAGE_COLS if result.kind == "pages" else KW_COLS
     try:
         rows = [{"site_id": site_id, "upload_id": up["id"], **{c: r.get(c) for c in cols}} for r in result.rows]
-        sb.upsert(table, rows, on)
+        sb.upsert(table, keep_known(result, rows, _stored(sb, table, site_id, result.competitor)), on)
     except Exception as e:
         try:
             from .failure_reasons import explain

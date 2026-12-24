@@ -3,6 +3,7 @@ Gates: word count | competitor names (site.competitor_names plus the competitor 
 medical disclaimer (medical sites) | links (internal ones must point at pages that exist, none to other sites) | title and meta length.
 Used by content.write_one (when a draft is made) and by publisher (last look before going live). evaluate() is pure: pass the data in."""
 import re
+import html as _html
 from urllib.parse import urlparse
 from .humanize import plain
 
@@ -12,6 +13,10 @@ CLAIMS = re.compile(r"(?i)(?<![a-z])(guarantee[ds]?|100\s?%|risk[- ]free|zero ri
                     r"top 1|guaranteed? (?:results?|ranking))(?![a-z])")
 VARY = re.compile(r"(?is)(results?|risks?|outcomes?|recovery)[^.]{0,90}\b(differ|differs|vary|varies|varying|depend|depends|different)\b|\b(differ|vary|varies)\b[^.]{0,60}\b(person|patient|individual|body|bodies)\b")
 ADVICE = re.compile(r"(?is)\b(talk|speak|consult|see|ask|meet|visit|check with|discuss)\b[^.]{0,70}\b(doctor|surgeon|specialist|physician|health ?care|clinician|qualified)\b|\b(doctor|surgeon|specialist|physician)\b[^.]{0,50}\b(must|needs? to|should|can)\b[^.]{0,30}\b(assess|examine|check|advise|decide|evaluate)")
+# "Medically reviewed by Dr. X" may only be printed by the page builder, and only after a doctor confirmed it. The article text itself never says it.
+REVIEW_CLAIM = re.compile(r"(?i)\b(?:medically|clinically|doctor)[- ](?:reviewed|verified|approved|checked)\b|\b(?:article|post|page|blog|guide|content|information)\b[^.]{0,20}\b(?:was|is|has been|were)\s+(?:\w+\s+)?(?:reviewed|checked|verified|approved)\s+by\b|\breviewed by:?\s+(?:dr\b|doctor\b)")
+DANGLING = {"and", "or", "of", "the", "a", "an", "to", "for", "with", "in", "on", "at", "by", "from", "as", "but", "nor", "so", "than", "that", "which", "who", "how", "what", "when", "where", "why", "if", "is", "are",
+            "was", "be", "can", "may", "will", "your", "our", "their", "its", "his", "her", "my", "this", "these", "about", "after", "before", "into", "first", "more", "most", "some", "any", "every", "each", "both", "not", "vs", "&", "+", "-", "|", "/"}
 GENERIC = {"clinic", "hospital", "doctor", "surgery", "health", "care", "medical", "center", "centre", "plastic", "cosmetic", "surgeon", "institute"}
 
 
@@ -34,6 +39,32 @@ def competitor_terms(domains=(), names=(), own_domain=""):
 
 def _find(term, text): return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text) is not None
 
+def fit_text(s, lo, hi):
+    """Make a title or description fit `hi` characters by cutting whole words (never mid-word), and leave no dangling 'and', 'of', ':' at the end.
+    A description is cut at the end of a sentence when that still leaves at least `lo` characters. Text that cannot be cut (one long word) comes back unchanged."""
+    s = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip().strip("\"\u201c\u201d").strip()
+    if len(s) <= hi: return re.sub(r"[\s:;,|&/\u2013\u2014-]+$", "", s)
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", s) if lo <= m.end() <= hi]
+    if ends: return s[:ends[-1]]
+    head = s[:hi + 1]
+    if " " not in head: return s
+    words = head[:head.rindex(" ")].split(" ")
+    while words:
+        last = re.sub(r"[\s:;,|/\u2013\u2014-]+$", "", words[-1])
+        if not last or last.lower() in DANGLING: words.pop(); continue
+        words[-1] = last
+        text = " ".join(words)
+        if text.count("(") > text.count(")"): words = text[:text.rindex("(")].split(); continue      # do not stop inside a bracket
+        return text
+    return s
+
+def claim_problems(site, text):
+    """Claim and banned words in a short text (title, description)."""
+    low = (text or "").lower()
+    return sorted({m.group(0).lower() for m in CLAIMS.finditer(low)} | {b for b in (site.get("banned_terms") or []) if b and _find(b.lower(), low)})
+def title_ok(site, s): return TITLE_MIN <= len(s or "") <= TITLE_MAX and not claim_problems(site, s)
+def meta_ok(site, s): return META_MIN <= len(s or "") <= META_MAX and not claim_problems(site, s)
+
 def links_of(html): return re.findall(r'<a\b[^>]*\bhref=["\']([^"\']+)', html or "", re.I)
 
 def evaluate(site, post, known_urls=(), competitor_domains=(), own_hosts=()):
@@ -53,6 +84,7 @@ def evaluate(site, post, known_urls=(), competitor_domains=(), own_hosts=()):
     # 3 claims
     cl = sorted({m.group(0).lower() for m in CLAIMS.finditer(low)}); banned = sorted(b for b in (site.get("banned_terms") or []) if b and _find(b.lower(), low))
     gate("claims", not (cl or banned), "The article makes a promise or claim that is not allowed (" + ", ".join((cl + banned)[:3]) + "). Reword it.")
+    if REVIEW_CLAIM.search(low) and g["claims"]["ok"]: gate("claims", False, "The text says that a doctor has reviewed it. Only the page itself may show that, after a doctor has confirmed it. Remove that sentence.")
     # 4 disclaimer
     if medical:
         miss = [m for m, rx in (("that results and risks differ from person to person", VARY), ("that a qualified doctor needs to assess each person", ADVICE)) if not rx.search(text)]
@@ -90,7 +122,7 @@ def plain_gate(name, detail):
     m = re.match(r"(\d+) words, allowed (\d+) to (\w+)", d)
     if name == "word_count" and m: return f"The article has {m.group(1)} words; it should have {m.group(2)} to {m.group(3)}."
     if name == "humanizer_lint": return "The writing sounds machine-made or breaks a writing rule: " + d + "."
-    if name == "reviewer": return "The doctor has not reviewed this post yet."
+    if name == "reviewer": return "Nobody has read and approved this post yet."
     if name == "approved": return "The post is not approved."
     if name == "content_present": return "The post has no title or no text."
     if name == "claims": return "The article makes a promise, ranking claim or names another clinic: " + d + "."

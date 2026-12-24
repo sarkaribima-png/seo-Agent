@@ -1,8 +1,10 @@
 """Keeps content_plan.status in step with the real work, so the owner's plan page always shows where each approved item is:
-approved -> drafting (writer started) -> in_review (draft waits for the doctor) -> scheduled (approved, waits for its publishing slot) -> published.
+approved -> drafting (writer started) -> in_review (draft waits for the owner to read and approve it) -> scheduled (approved, waits for its publishing slot) -> published.
 failed = could not be written or published (plain reason in content_plan.reason). A rejected draft becomes skipped.
 Rules: never moves backwards except for an explicit send-back or retry, never touches suggested / changed / skipped items (nobody approved them),
 never raises (a status note must not stop a post). sync() works out the right status from content_ideas and content_posts, so it also repairs rows after a crash."""
+import re, uuid, datetime as dt
+import requests
 from . import sb
 from . import failure_reasons as FR
 
@@ -10,8 +12,25 @@ ORDER = {"approved": 0, "drafting": 1, "in_review": 2, "scheduled": 3, "publishe
 LIVE = ("approved", "drafting", "in_review", "scheduled", "failed")
 
 
+CLAIM = re.compile(r"^(?:Publishing|Writing) now, started (\S+) \(\w+\)$")   # note a run leaves in the row's `error` while it works on it
+
+def claim_note(kind, now):
+    """'Publishing now, started <time> (<run>)': tells a second run (hourly publisher, button, schedule) that this row is being worked on."""
+    return f"{kind} now, started {now.isoformat()} ({uuid.uuid4().hex[:8]})"
+def claim_time(row):
+    m = CLAIM.match(str((row or {}).get("error") or ""))
+    try: return dt.datetime.fromisoformat(m.group(1)) if m else None
+    except ValueError: return None
+def claim(table, row, note, extra=None):
+    """Take a row for this run, only if it is STILL 'approved' and nobody else touched its note since we read it. One database statement, so two runs cannot both win.
+    Returns the fresh row, or None when another run (or the owner taking the post back) was faster."""
+    err = row.get("error")
+    r = requests.patch(sb._u(table), headers=sb._h({"Prefer": "return=representation"}), timeout=30, json={"error": note, **(extra or {})},
+                       params={"id": f"eq.{row['id']}", "status": "eq.approved", "error": "is.null" if err is None else f"eq.{err}"})
+    got = sb._check(r).json(); return got[0] if got else None
+
 def _now():
-    import datetime as dt; return dt.datetime.now(dt.timezone.utc).isoformat()
+    return dt.datetime.now(dt.timezone.utc).isoformat()
 
 def plain_reason(err):
     """Owner-friendly text for an error."""
@@ -40,6 +59,7 @@ def mark_idea(idea_id, status, reason=None, force=False, store=sb):
 
 def wanted(item, idea, post, site):
     """(status, reason) the plan item should have, from the idea and its newest post. None = leave as is."""
+    if post and post.get("status") == "rejected" and idea and idea.get("status") in ("approved", "drafting"): post = None   # "Rewrite": the old draft is out, the topic is being written again
     if post:
         st = post.get("status")
         if st == "published": return "published", None
@@ -49,7 +69,7 @@ def wanted(item, idea, post, site):
             return "in_review", (iss[-1] if iss else "The draft needs changes before it can go live.")[:300]
         if st == "approved":
             need = bool(site.get("reviewer_required") or site.get("profile") == "medical")
-            return ("in_review", "Waiting for the doctor's review.") if need and not post.get("reviewed_at") else ("scheduled", None)
+            return ("in_review", "Waiting for you to read and approve it.") if need and not post.get("reviewed_at") else ("scheduled", None)
         if st == "draft": return "in_review", None
     if idea:
         if idea.get("status") == "drafting": return "drafting", None

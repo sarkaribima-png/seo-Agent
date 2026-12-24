@@ -8,6 +8,7 @@ from .wp import WP, secret
 from . import placement
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+FTP_TIMEOUT = int(os.environ.get("FTP_TIMEOUT", "180"))   # seconds without an answer; shared hosts can be slow with pictures
 RISKY = re.compile(r"(?i)\b(guarantee[ds]?|100\s?%|no risk|risk[- ]free|cure[ds]?|miracle|best (?:doctor|surgeon|clinic)|number one|#1)\b")
 
 
@@ -20,7 +21,7 @@ class Remote:
             import paramiko
             t = paramiko.Transport((self.host, int(self.port or 22))); t.connect(username=self.user, password=self.pw); self._sftp = paramiko.SFTPClient.from_transport(t); return self
         import ftplib
-        c = (ftplib.FTP_TLS if self.proto == "ftps" else ftplib.FTP)(); c.connect(self.host, int(self.port or 21), timeout=60); c.login(self.user, self.pw)
+        c = (ftplib.FTP_TLS if self.proto == "ftps" else ftplib.FTP)(); c.connect(self.host, int(self.port or 21), timeout=FTP_TIMEOUT); c.login(self.user, self.pw)
         if self.proto == "ftps": c.prot_p()
         c.set_pasv(True); self.c = c; return self
     def read(self, path):
@@ -66,6 +67,11 @@ class Remote:
                 self.last_error = None; return out
         except Exception as e:
             self.last_error = (self.last_error + "; " if self.last_error else "") + f"LIST failed: {str(e)[:80]}"; return []
+    def drop(self):
+        """Forget a broken connection without talking to the server (a polite QUIT on a dead line would wait for the whole timeout)."""
+        c, self.c, self._sftp = (self._sftp or self.c), None, None
+        try: c.close()
+        except Exception: pass
     def close(self):
         try: (self._sftp.close() if self._sftp else self.c.quit())
         except Exception: pass
@@ -272,9 +278,9 @@ def pin_post_urls(h, url, own_base, own_host, aliases=(), og_image=None):
     if _meta_rx("name", "twitter:url").search(h): h = _put_meta(h, "name", "twitter:url", url, add=False)
     if og_image and _meta_rx("property", "og:image").search(h): h = _put_meta(h, "property", "og:image", og_image, add=False)
     return h
-def post_jsonld(p, url, date, img=None):
+def post_jsonld(p, url, date, img=None, modified=None):
     """BlogPosting data for a new post. url / @id / mainEntityOfPage all point at the post itself. Never carries rating or review data."""
-    ld = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": (p.get("title") or "")[:110], "datePublished": date, "dateModified": date,
+    ld = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": (p.get("title") or "")[:110], "datePublished": date, "dateModified": max(date, modified or date),
           "url": url, "mainEntityOfPage": {"@type": "WebPage", "@id": url}, **({"image": img} if img else {})}
     if _bad_schema(ld): raise RuntimeError("Rating or Review schema is not allowed")
     return ld
@@ -305,6 +311,55 @@ def _strings_of(o):
         for v in o: yield from _strings_of(v)
 
 
+# ---------- blog list: find the card(s) of one post (pure, tested without a server) ----------
+CARD_CLASSES = {"sab-card", "blog-card", "pc"}      # every card design used so far; the site's current card_html adds its own class
+_TOK = re.compile(r"""<!--.*?-->|<\?.*?\?>|<(script|style)\b.*?</\1\s*>|<(/?)([a-zA-Z][\w-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>""", re.S | re.I)
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+def _tree(h):
+    """Flat list of elements {tag, attrs, start, end, up}. Forgiving about missing end tags; comments, PHP, scripts and styles are skipped."""
+    out, stack = [], []
+    for m in _TOK.finditer(h):
+        if not m.group(3): continue
+        tag = m.group(3).lower()
+        if not m.group(2):
+            el = {"tag": tag, "attrs": m.group(4), "start": m.start(), "end": None, "up": stack[-1] if stack else None}; out.append(el)
+            if tag in _VOID or m.group(4).rstrip().endswith("/"): el["end"] = m.end()
+            else: stack.append(el)
+        elif any(e["tag"] == tag for e in stack):
+            while stack:
+                e = stack.pop()
+                if e["tag"] == tag: e["end"] = m.end(); break
+                e["end"] = m.start()      # its end tag is missing
+    for e in stack: e["end"] = len(h)
+    return out
+def _classes(el): return set((_attr("<x " + el["attrs"] + ">", "class") or "").split())
+def _ups(el):
+    while el: yield el; el = el["up"]
+def find_cards(h, is_post, extra_classes=()):
+    """-> ([(start, end)] of the cards that link to the post, True if the post is linked somewhere in the page body outside a card we recognise).
+    is_post(href) says whether a link goes to the post. Links in the menu, header or footer do not count."""
+    names = CARD_CLASSES | set(extra_classes); els = _tree(h); links = [e for e in els if e["tag"] == "a"]; href = lambda e: _attr("<a " + e["attrs"] + ">", "href") or ""
+    spans, loose = set(), False
+    for a in links:
+        if not is_post(href(a)): continue
+        ups = list(_ups(a))
+        if any(e["tag"] in ("nav", "header", "footer") and not (_classes(e) & names) for e in ups) and not any(_classes(e) & names for e in ups): continue
+        card = next((e for e in ups if _classes(e) & names), None)
+        if card is None:      # an unknown design: an <article> that links to this post and to nothing else is its card
+            art = next((e for e in ups if e["tag"] == "article"), None)
+            if art and all(is_post(href(x)) for x in links if art["start"] <= x["start"] < art["end"]): card = art
+        if card and card["end"]: spans.add((card["start"], card["end"]))
+        else: loose = True
+    return sorted(x for x in spans if not any(y != x and y[0] <= x[0] and x[1] <= y[1] for y in spans)), loose
+def put_card(h, card, is_post, extra_classes=()):
+    """Swap the post's card for the new one, in the same place (extra copies go). (new_html, 'replaced' | 'listed' | 'missing')."""
+    spans, loose = find_cards(h, is_post, extra_classes)
+    if not spans: return h, "listed" if loose else "missing"
+    for n, (a, b) in reversed(list(enumerate(spans))):
+        h = h[:a] + (card + h[b:] if n == 0 else re.sub(r"^[ \t]*\r?\n?", "", h[b:], count=1))
+    return h, "replaced"
+
+
 # ---------- the client ----------
 class Static(WP):
     static = True
@@ -324,6 +379,10 @@ class Static(WP):
     def _rem(self):
         if not self._on: self.r.connect(); self._on = True
         return self.r
+    def reset(self):
+        """Start with a new connection at the next call (used after a failed upload)."""
+        self._on = False
+        if hasattr(self.r, "drop"): self.r.drop()
     # -- mapping between a page URL, an id and a file
     @staticmethod
     def pid(url): return zlib.crc32(("/" + urlparse(url).path.strip("/")).lower().encode())
@@ -460,7 +519,7 @@ class Static(WP):
         h = re.sub(r"""(\b(?:href|src)=["'])(?!https?:|//|/|#|mailto:|tel:|data:|javascript:)([^"']+)(["'])""", root_rel, h, flags=re.I)
         imgs = p.get("images") or []; date = (p.get("published_at") or dt.datetime.now(dt.timezone.utc).isoformat())[:10]
         hero = f'<img src="{_esc(imgs[0]["url"])}" alt="{_esc(imgs[0].get("alt") or p["title"])}" width="{imgs[0].get("w", 1536)}" height="{imgs[0].get("h", 1024)}" style="max-width:100%;height:auto">' if imgs and imgs[0]["url"] not in p["html"] else ""
-        rev = f'<p class="sab-meta">Medically reviewed by {_esc(self.site["reviewer_name"])}</p>' if self.site.get("reviewer_required") and self.site.get("reviewer_name") else ""
+        rev = f'<p class="sab-meta">Medically reviewed by {_esc(self.site["reviewer_name"])}</p>' if p.get("doctor_confirmed") is True and self.site.get("reviewer_name") else ""   # only when a doctor really read it; the owner's approval is not a doctor's review
         try: shown = dt.date.fromisoformat(date).strftime("%d %B %Y").lstrip("0")
         except ValueError: shown = date
         css = '<style>:where(.sab-meta){display:inline-block;color:#5b6470;font-size:.92rem;margin:.25rem 1rem .6rem 0}</style>'
@@ -484,7 +543,7 @@ class Static(WP):
         h = _put_meta(h, "name", "robots", "index,follow,max-image-preview:large", add=True)   # a template page may be noindex; a published post never is
         h = strip_rating_markup(h)   # template JSON-LD and Review / Rating microdata never reach a new post
         h = pin_post_urls(h, url, self.public_base, own_netloc, hosts, imgs[0]["url"] if imgs else None)
-        h = _into_head(h, '<script type="application/ld+json">' + json.dumps(post_jsonld(p, url, date, imgs[0]["url"] if imgs else None), ensure_ascii=False).replace("</", "<\\/") + "</script>")
+        h = _into_head(h, '<script type="application/ld+json">' + json.dumps(post_jsonld(p, url, date, imgs[0]["url"] if imgs else None, dt.datetime.now(dt.timezone.utc).date().isoformat()), ensure_ascii=False).replace("</", "<\\/") + "</script>")
         bad = check_post_page(h, url, own_netloc, hosts)
         if bad: raise RuntimeError("The new page was not uploaded because its addresses are wrong: " + "; ".join(bad[:3]))
         return h
@@ -519,24 +578,56 @@ class Static(WP):
             h = re.search(r"<h3[^>]*>(.*?)</h3>", m.group(0), re.S | re.I)
             return "" if h and re.sub(r"\W+", " ", html.unescape(re.sub(r"<[^>]+>", "", h.group(1)))).strip().lower() == want else m.group(0)
         return re.sub(r"<article\b[^>]*data-sab-placeholder[^>]*>.*?</article>\s*", f, t, flags=re.S | re.I)
+    def _is_post(self, url, page=None):
+        """A test for links: does this href (absolute, www or not, old domain, or relative to `page`) go to `url`?"""
+        own = {host_of(self.public_base), host_of(self.base), host_of(url)} | {bare_host(x) for x in self.aliases}; path = lambda u: re.sub(r"/index\.(html?|php)$", "/", urlparse(u).path).rstrip("/").lower() or "/"
+        def f(href):
+            href = html.unescape(href or "").strip()
+            if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:", "<?")): return False
+            u = urljoin(page or self.public_base + "/", href); return host_of(u) in own and path(u) == path(url)
+        return f
+    def _live_target(self, p):
+        """(url, path) to write. A post that is already live stays at its address, even if the slug or the layout setting changed since then."""
+        url, path = self.post_target(p["slug"]); old = p.get("publish_url")
+        if old and not self._is_post(url)(old):
+            try: f, _ = self._file(old)
+            except RuntimeError: return url, path      # the old file is gone: use the normal address
+            return self.public_base + urlparse(old).path, f
+        return url, path
+    def first_published(self, p):
+        """Date (YYYY-MM-DD) printed on the live page of this post, or None. Used when the database no longer has it."""
+        try:
+            b = self._rem().read(self._live_target(p)[1]); m = re.search(r'"datePublished"\s*:\s*"(\d{4}-\d{2}-\d{2})', self._dec(b)[0]) if b else None
+            return m.group(1) if m else None
+        except Exception: return None
+    def _add_to_sitemap(self, url):
+        r = self._rem(); f = posixpath.join(self.root, "sitemap.xml"); sm = r.read(f); today = str(dt.date.today())
+        if sm is None: return "no sitemap.xml found"
+        t, enc = self._dec(sm); same = self._is_post(url)
+        for m in re.finditer(r"<url>(?:(?!</url>).)*?<loc>\s*(.*?)\s*</loc>.*?</url>", t, re.S):
+            if not same(m.group(1)): continue
+            new = re.sub(r"<lastmod>.*?</lastmod>", f"<lastmod>{today}</lastmod>", m.group(0), count=1, flags=re.S)      # listed already: only its date changes
+            if new != m.group(0): r.write(f, (t[:m.start()] + new + t[m.end():]).encode(enc, "replace"))
+            return None
+        if "</urlset>" not in t: return "sitemap.xml is an index file, so the post was not added to it"
+        r.write(f, t.replace("</urlset>", f"  <url><loc>{_esc(url)}</loc><lastmod>{today}</lastmod></url>\n</urlset>", 1).encode(enc, "replace"))
+    def _add_to_blog(self, p, url):
+        r = self._rem(); ix, b = self._blog_index()
+        if b is None: return "no blog index page found"
+        t, enc = self._dec(b); mark = "<!--SAB-POSTS-->"; card = self._card(p, url); root = _tree(card)[:1]
+        own = [c for c in (_attr("<x " + root[0]["attrs"] + ">", "class") or "").split()[:1]] if root else []
+        page = self.public_base + "/" + posixpath.relpath(ix, self.root); new, how = put_card(self._drop_placeholder(t, p["title"]), card, self._is_post(url, page), own)
+        if how == "missing":
+            if mark not in t: return "blog index not updated: put <!--SAB-POSTS--> in the blog index page where the list should start"
+            new = new.replace(mark, mark + "\n" + card, 1)
+        if new != t:
+            if how == "replaced": r.write(posixpath.join(self.root, ".sab", f"{int(time.time() * 1000)}.bak"), b)
+            r.write(ix, new.encode(enc, "xmlcharrefreplace"))
+        if how == "listed": return "the blog list already links to this post in its own design, so its entry was not changed"
     def publish_post(self, p):
-        """Upload the finished page, add it to sitemap.xml and the blog index. Returns (url, notes)."""
-        r = self._rem(); notes = []; url, path = self.post_target(p["slug"])
-        r.write(path, self.build_post_page(p, url).encode("utf-8"))
-        sm = r.read(posixpath.join(self.root, "sitemap.xml"))
-        if sm is not None:
-            t = sm.decode("utf-8", "replace")
-            if url in t: pass
-            elif "</urlset>" in t:
-                r.write(posixpath.join(self.root, "sitemap.xml"), t.replace("</urlset>", f"  <url><loc>{url}</loc><lastmod>{dt.date.today()}</lastmod></url>\n</urlset>", 1).encode("utf-8"))
-            else: notes.append("sitemap.xml is an index file, so the post was not added to it")
-        else: notes.append("no sitemap.xml found")
-        ix, b = self._blog_index()
-        if b is None: notes.append("no blog index page found")
-        else:
-            t, enc = self._dec(b)
-            if "<!--SAB-POSTS-->" in t and url not in t:
-                t = self._drop_placeholder(t, p["title"])
-                r.write(ix, t.replace("<!--SAB-POSTS-->", "<!--SAB-POSTS-->\n" + self._card(p, url), 1).encode(enc, "replace"))
-            elif "<!--SAB-POSTS-->" not in t: notes.append("blog index not updated: put <!--SAB-POSTS--> in the blog index page where the list should start")
-        return url, notes
+        """Upload the finished page, list it in sitemap.xml and in the blog list. Returns (url, notes).
+        Publishing a live post again (p['publish_url'] is set) writes over the same page, swaps its card for the current design and never adds a second entry.
+        p['published_at'] is the date shown on the page, the card and in the structured data."""
+        url, path = self._live_target(p)
+        self._rem().write(path, self.build_post_page(p, url).encode("utf-8"))
+        return url, [n for n in (self._add_to_sitemap(url), self._add_to_blog(p, url)) if n]

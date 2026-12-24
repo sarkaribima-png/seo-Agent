@@ -1,6 +1,8 @@
 """Phase 2: write drafts for approved ideas, make images, create WordPress drafts, publish approved posts.
-Run: python -m seo_agent.content write <site_id>   |   python -m seo_agent.content publish <site_id>"""
-import os, re, io, sys, json, base64, html as htmlmod, datetime as dt
+Run: python -m seo_agent.content make|write|publish|plan <site_id|all>
+  make     "Prepare my posts": plan, choose the best topics, write them. Never publishes: a person approves every post
+  write    drafts for approved topics      publish  approved posts go live now (publisher.publish_now: the one publish path)      plan  build the topic plan (planner.generate)"""
+import os, re, io, sys, json, time, base64, html as htmlmod, datetime as dt
 import requests
 from . import sb
 from . import failure_reasons as FR
@@ -9,6 +11,12 @@ from .humanize import RULES, lint, plain
 
 TARGET_GRADE = float(os.environ.get("READABILITY_TARGET", "5.5"))
 MAX_DRAFTS = int(os.environ.get("MAX_DRAFTS_PER_RUN", "2"))
+MAKE_MINUTES = 40             # no sign of life for longer than this: the "make" run died
+MAX_TRIES = 2                 # automatic tries per topic; after that a person has to press Write / Retry
+WRITING_MINUTES = 90          # a topic "being written" for longer than this belongs to a run that died
+UPLOAD_TRIES = 3
+MAKE_PAUSE = float(os.environ.get("MAKE_PAUSE", "2"))         # lets two runs started in the same second see each other
+UPLOAD_WAIT = float(os.environ.get("UPLOAD_WAIT", "5"))      # seconds before the 2nd try; three times as long before the 3rd
 MODEL = os.environ.get("CONTENT_MODEL", "claude-sonnet-5-5")
 IMG_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-1")
 IMG_STYLE = {"medical": "Photorealistic editorial photograph, natural window light, soft neutral and warm palette, shallow depth of field, "
@@ -91,10 +99,12 @@ def brain_context(site_id, profile):
     return {"facts_and_references": parts, "seo_rules": [f"{r['title']}: {r['rule']}" for r in rules][:20]}
 
 
-def ask(user, prev=""):
+def claude(system, user, max_tokens=12000):
+    """The only place in this file that calls the writing model."""
     import anthropic
-    r = anthropic.Anthropic().messages.create(model=MODEL, max_tokens=12000, system=SYS, messages=[{"role": "user", "content": user}])
+    r = anthropic.Anthropic().messages.create(model=MODEL, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}])
     return "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
+def ask(user, prev=""): return claude(SYS, user)
 
 
 HUM = """You are a careful human editor. Rewrite the article so it reads like a real person wrote it, not a machine. Keep every fact,
@@ -107,12 +117,10 @@ Reply with the article HTML only inside <article></article>."""
 
 
 def humanize_pass(art, banned, medical, target):
-    import anthropic
-    r = anthropic.Anthropic().messages.create(model=MODEL, max_tokens=12000, system=HUM, messages=[{"role": "user", "content": art}])
-    new = tag("".join(b.text for b in r.content if getattr(b, "type", "") == "text"), "article")
+    new = tag(claude(HUM, art), "article")
     if not new: return art, False
     w0, w1 = len(plain(art).split()), len(plain(new).split())
-    if grade(new) > TARGET_GRADE + 0.7 or lint(new, banned, medical) or not (0.85 * w0 <= w1 <= 1.15 * w0): return art, False
+    if grade(new) > max(TARGET_GRADE, grade(art)) or lint(new, banned, medical) or not (0.85 * w0 <= w1 <= 1.15 * w0): return art, False
     return new, True
 
 
@@ -274,10 +282,23 @@ def compose_banner(raw, title, color, logo):
 
 
 def upload_media(w, raw, name, alt):
+    """Upload one picture. A slow or broken connection gets up to 3 tries with a pause in between and a new connection each time; a refused login is not repeated."""
+    for n in range(1, UPLOAD_TRIES + 1):
+        try: return _upload_media(w, raw, name, alt)
+        except Exception as e:
+            st = getattr(getattr(e, "response", None), "status_code", None)
+            final = n == UPLOAD_TRIES or st in (400, 401, 403, 413, 415) or FR.explain_full(e)["code"] in ("FTP_LOGIN_FAILED", "FTP_SECRET_MISSING")
+            print(f"picture upload, try {n} failed:", FR.redact(e, 150))
+            if hasattr(w, "reset"): w.reset()
+            if final: raise
+            time.sleep(UPLOAD_WAIT * 3 ** (n - 1))
+
+
+def _upload_media(w, raw, name, alt):
     data, ctype, ext, size = to_webp(raw)
     if getattr(w, "static", False):
         return {"id": name, "url": w.upload_image(data, f"{name}.{ext}"), "alt": alt, "w": size[0], "h": size[1]}
-    r = requests.post(w.base + "/wp-json/wp/v2/media", auth=w.auth, timeout=120, data=data,
+    r = requests.post(w.base + "/wp-json/wp/v2/media", auth=w.auth, timeout=180, data=data,
                       headers={"Content-Disposition": f'attachment; filename="{name}.{ext}"', "Content-Type": ctype})
     r.raise_for_status(); m = r.json()
     requests.post(f"{w.base}/wp-json/wp/v2/media/{m['id']}", auth=w.auth, timeout=60, json={"alt_text": alt, "title": alt[:80]})
@@ -314,60 +335,185 @@ def pick_category(w, site):
         return None
 
 
+FIXMETA = """You write the title and the description that Google shows for a page. Plain English, true to the article, no claims, no promises, no numbers that
+are not in the article, no clinic or doctor names. Fix the problems you are given. Count the characters.
+Reply with exactly these tags and nothing else:
+<meta_title>40-58 characters, contains the primary keyword, a complete phrase</meta_title>
+<meta_description>120-150 characters, one or two complete sentences</meta_description>"""
+
+
+def fit_meta(site, idea, art, mt, md):
+    """Title and description inside the limits: cut at a word if too long; if that is not enough, ask the model once. What still does not fit is left for the gate to report."""
+    G = draft_gates; T = lambda x: G.fit_text(x, G.TITLE_MIN, G.TITLE_MAX); D = lambda x: G.fit_text(x, G.META_MIN, G.META_MAX)
+    mt, md = T(mt), D(md)
+    if G.title_ok(site, mt) and G.meta_ok(site, md): return mt, md
+    why = []
+    if not G.title_ok(site, mt): why.append(f"title: has {len(mt)} characters, must have {G.TITLE_MIN} to {G.TITLE_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, mt)))
+    if not G.meta_ok(site, md): why.append(f"description: has {len(md)} characters, must have {G.META_MIN} to {G.META_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, md)))
+    try:
+        t = claude(FIXMETA, json.dumps({"problems": why, "title": mt, "description": md, "topic": idea["title"], "primary_keyword": idea["primary_keyword"], "article": plain(art)[:3000]}), 600)
+        a, b = T(tag(t, "meta_title")), D(tag(t, "meta_description"))
+        if not G.title_ok(site, mt) and G.title_ok(site, a): mt = a
+        if not G.meta_ok(site, md) and G.meta_ok(site, b): md = b
+    except Exception as e: print("title/description fix failed:", FR.redact(e, 150))
+    return mt, md
+
+
+def draft_problems(site, row):
+    """Plain reasons why this draft could not go live: the draft gates plus the publisher's own text gates, so nothing the owner approves bounces back later."""
+    from . import publisher
+    res = draft_gates.check_post(site, row); out = list(res["reasons"])
+    for k, v in publisher.text_gates(site, row, sys.modules[__name__]).items():
+        if not v["ok"] and not (k == "word_count" and not res["gates"]["word_count"]["ok"]) and not (k == "claims" and not (res["gates"]["claims"]["ok"] and res["gates"]["competitors"]["ok"])):
+            out.append(draft_gates.plain_gate(k, v["detail"]))
+    return out
+
+
+def repair(site, idea, brain, art, mt, md, reasons):
+    """ONE more round with the model: fix exactly these reasons. -> (article, title, description), or None when there is nothing usable."""
+    tgt = int(idea.get("word_count") or 1200)
+    ask_for = {"task": "REPAIR the article below. Fix EXACTLY the problems listed and change nothing else. Keep the headings, the facts and the HTML tags. Do not add facts or numbers. "
+                       "To fix a link, remove the <a> tag and keep its words. Return all output tags.",
+               "problems": reasons, "target_words": tgt, "banned_terms": site.get("banned_terms") or [], "max_reading_grade": TARGET_GRADE,
+               "post": {"title": idea["title"], "primary_keyword": idea["primary_keyword"]}, "meta_title": mt, "meta_description": md, "brain": brain, "previous_article": art}
+    if any("link(s) to your own pages" in r for r in reasons): ask_for["pages_you_may_link_to"] = draft_gates.load_known_urls(site["id"])[:40]
+    t = ask(json.dumps(ask_for)); new = tag(t, "article")
+    if not new: return None
+    nums = lambda x: set(re.findall(r"\d+(?:[.,]\d+)*", x)); extra = nums(plain(new)) - nums(plain(art)) - nums(json.dumps([brain, idea["title"], idea["primary_keyword"]], default=str))
+    if extra: print("repair not used: it added numbers that are not in our facts:", sorted(extra)[:5]); return None
+    G = draft_gates; a, b = G.fit_text(tag(t, "meta_title"), G.TITLE_MIN, G.TITLE_MAX), G.fit_text(tag(t, "meta_description"), G.META_MIN, G.META_MAX)
+    return new, (a if not G.title_ok(site, mt) and G.title_ok(site, a) else mt), (b if not G.meta_ok(site, md) and G.meta_ok(site, b) else md)
+
+
 def write_one(site, idea, w):
-    brain = brain_context(site["id"], site.get("profile"))
+    brain = brain_context(site["id"], site.get("profile")); static = getattr(w, "static", False)
     best = draft_article(site, idea, brain); t = best["t"]
     try: prompts = json.loads(tag(t, "image_prompts") or "[]")
     except ValueError: prompts = []
     if not prompts: prompts = [idea["primary_keyword"] + " concept", idea["title"] + " concept"]
     raw, note = make_images(prompts, site.get("profile")); slug = slugify(tag(t, "slug") or idea["primary_keyword"]); imgs = []
-    title = idea["title"]; logo = fetch_logo(site["id"]); color = site.get("brand_color") or "#2563eb"
+    title = idea["title"]; logo = fetch_logo(site["id"]); color = site.get("brand_color") or "#2563eb"; pic_note = note
     for n, (b, p) in enumerate(raw):
         try:
             if n == 0 and FEATURED_MODE == "banner":
                 try: b = compose_banner(b, title, color, logo)
                 except Exception as e: note = f"banner text failed: {str(e)[:120]}"
             imgs.append(upload_media(w, b, f"{slug}-{n + 1}", (title if n == 0 else f"{idea['primary_keyword']}: {p}")[:120]))
-        except Exception as e: note = f"upload failed: {str(e)[:150]}"
-    body = place_images(best["art"], imgs[1:] if FEATURED_MODE == "banner" else imgs); cat = None if getattr(w, "static", False) else pick_category(w, site)
-    mt, md = tag(t, "meta_title")[:70] or title, tag(t, "meta_description")[:170]
-    if getattr(w, "static", False): wp_id = None   # plain HTML site: the page file is built and uploaded when the post is published
-    else:
+        except Exception as e: pic_note = f"upload failed: {str(e)[:150]}"
+    no_pictures = not imgs and bool(pic_note)      # pictures were wanted, and not one arrived
+    if no_pictures: note = "The post was written without pictures."
+    elif pic_note: note = "Not every picture could be added to this post."
+    body = lambda art: place_images(art, imgs[1:] if FEATURED_MODE == "banner" else imgs)
+    mt, md = fit_meta(site, idea, best["art"], tag(t, "meta_title") or title, tag(t, "meta_description"))
+    if draft_gates.claim_problems(site, title) and draft_gates.title_ok(site, mt): title = mt      # a topic name with a claim word can never go live; the checked page title can
+    row = {"site_id": site["id"], "idea_id": idea["id"], "title": title, "slug": slug, "html": body(best["art"]), "meta_title": mt, "meta_description": md, "target_words": idea.get("word_count"), "images": imgs}
+    try:
+        reasons = draft_problems(site, row)
+        if reasons:
+            print("draft needs a repair round:", reasons); fixed = None
+            try: fixed = repair(site, idea, brain, best["art"], mt, md, reasons)
+            except Exception as e: print("repair round failed:", FR.redact(e, 150))
+            if fixed:
+                new = {**row, "html": body(fixed[0]), "meta_title": fixed[1], "meta_description": fixed[2]}; left = draft_problems(site, new)
+                print("after repair:", left or "all checks passed")
+                if len(left) < len(reasons): row, reasons = new, left      # keep the better version
+    except Exception as e: reasons = ["The quality check could not run (" + str(e)[:80] + "), so a person must look at this draft."]      # fail closed
+    row.update(words=len(plain(row["html"]).split()), grade=grade(row["html"]), wp_post_id=None, status="needs_changes" if reasons else "draft")
+    if not static:   # a plain HTML site gets its page file when the post is published; WordPress gets a draft now
+        cat = pick_category(w, site)
         r = requests.post(w.base + "/wp-json/wp/v2/posts", auth=w.auth, timeout=90,
-                          json={"title": title, "content": body, "status": "draft", "slug": slug, "excerpt": md,
+                          json={"title": title, "content": row["html"], "status": "draft", "slug": slug, "excerpt": row["meta_description"],
                                 **({"featured_media": imgs[0]["id"]} if (imgs and FEATURED_MODE == "banner") else {}), **({"categories": [cat]} if cat else {})})
-        r.raise_for_status(); wp_id = r.json()["id"]
-        try: w.set_seo(wp_id, mt, md)
+        r.raise_for_status(); row["wp_post_id"] = r.json()["id"]
+        try: w.set_seo(row["wp_post_id"], row["meta_title"], row["meta_description"])
         except Exception as e: note = (note + " | " if note else "") + f"seo meta failed: {str(e)[:120]}"
-    if FEATURED_MODE != "banner" and not getattr(w, "static", False): note = (note + " | " if note else "") + "Add the featured image in WordPress before approving"
-    row = {"site_id": site["id"], "idea_id": idea["id"], "title": title, "slug": slug, "html": body, "meta_title": mt, "meta_description": md,
-           "target_words": idea.get("word_count"), "words": best["words"], "grade": best["grade"], "issues": best["issues"] + ([note] if note else []),
-           "images": imgs, "wp_post_id": wp_id, "status": "draft"}
-    try: res = draft_gates.check_post(site, row)
-    except Exception as e: res = {"ok": False, "reasons": ["The quality check could not run (" + str(e)[:80] + "), so a person must look at this draft."]}   # fail closed
-    if not res["ok"]: row["status"] = "needs_changes"; row["issues"] = row["issues"] + [draft_gates.needs_changes_note(res)]
-    sb.insert("content_posts", [row]); return row
+        if FEATURED_MODE != "banner": note = (note + " | " if note else "") + "Add the featured image in WordPress before approving"
+    row["issues"] = lint(row["html"], site.get("banned_terms") or [], site.get("profile") == "medical") + ([note] if note else []) + ([draft_gates.needs_changes_note({"reasons": reasons})] if reasons else [])
+    row["publish_on"] = proposed_day(site, idea)
+    try: saved = sb.insert("content_posts", [row])
+    except Exception as e:
+        if "publish_on" not in str(e): raise
+        row.pop("publish_on"); saved = sb.insert("content_posts", [row])      # database without the new column yet
+    pid = (saved[0] if saved else {}).get("id") or f"idea-{idea['id']}"
+    if no_pictures: FR.fail(site["id"], f"pictures:post:{pid}", "The post was written without pictures. " + pic_note, {"title": title})
+    if reasons: FR.fail(site["id"], f"draft:post:{pid}", "draft needs changes: " + " ".join(reasons), {"title": title})
+    return row
 
 
-def write(site_id):
+def proposed_day(site, idea):
+    """Day suggested to the owner for this draft: the day of its plan item, or the next free day when that is over or full. None = no plan item (as soon as possible)."""
+    from . import publisher as P
+    try:
+        r = sb.select("content_plan", idea_id=f"eq.{idea['id']}")
+        if not r or not r[0].get("publish_date"): return None
+        return str(P.next_free_day(site["id"], dt.date.fromisoformat(str(r[0]["publish_date"])[:10]), P.now_utc(), site, idea["id"]))
+    except Exception as e: print("no date suggested:", str(e)[:150]); return None
+
+
+def topic_post(idea_id):
+    """The post already written for this topic, if any (rejected ones do not count: "Rewrite" rejects the old draft)."""
+    return next((p for p in sb.select("content_posts", idea_id=f"eq.{idea_id}", select="id,status") if p.get("status") != "rejected"), None)
+
+
+def stop_or_retry(site_id, idea, tries, error, text):
+    """A topic was not finished: back in line for the next run, or, after the last automatic try, stopped with a card that says why."""
+    sb.update("content_ideas", {"id": idea["id"]}, {"status": "approved", "error": str(error)[:300]}); ctx = {"title": idea.get("title")}
+    if tries >= MAX_TRIES:
+        plan_status.mark_idea(idea["id"], "failed", plan_status.plain_reason(error)); FR.fail(site_id, f"content:topic:{idea['id']}", f"topic stopped after {tries} tries: {FR.redact(error, 300)}", ctx)
+    else: plan_status.mark_idea(idea["id"], "approved", force=True); (FR.waiting if text else FR.fail)(site_id, f"content:topic:{idea['id']}", text or error, ctx)
+
+
+def recover_topics(site_id, now=None):
+    """Topics left in 'drafting' by a run that was cut off would never be picked up again. Never raises."""
+    now = now or dt.datetime.now(dt.timezone.utc); n = 0
+    try:
+        for i in sb.select("content_ideas", site_id=f"eq.{site_id}", status="eq.drafting"):
+            at = plan_status.claim_time(i) or i.get("decided_at"); at = dt.datetime.fromisoformat(str(at).replace("Z", "+00:00")) if at else None
+            if at and not at.tzinfo: at = at.replace(tzinfo=dt.timezone.utc)
+            if at and now - at < dt.timedelta(minutes=WRITING_MINUTES): continue      # probably still being written
+            n += 1
+            if topic_post(i["id"]): sb.update("content_ideas", {"id": i["id"]}, {"status": "drafted", "error": None}); plan_status.mark_idea(i["id"], "in_review", force=True); continue
+            stop_or_retry(site_id, i, i.get("attempts") or 0, "the writing run was cut off", "writing was interrupted")
+        last = FR.latest(site_id, "content_make")
+        if last and last.get("reason_code") == "PREPARING" and now - dt.datetime.fromisoformat(str(last["created_at"]).replace("Z", "+00:00")) > dt.timedelta(minutes=MAKE_MINUTES):
+            FR.fail(site_id, "content_make", "preparing the posts was cut off")
+    except Exception as e: print("could not check for interrupted topics:", str(e)[:150])
+    return n
+
+
+def write(site_id, limit=None, progress=None):
+    """Write drafts for approved topics (at most `limit`). Also finishes the topics a "make" run left behind."""
     from . import run, wp
-    cfg = run.sites()[site_id]; site = run.ensure_site(cfg); w = wp.client(cfg)
-    if site["mode"] == "paused": return print("site paused")
-    ideas = sb.select("content_ideas", site_id=f"eq.{site_id}", status="eq.approved", attempts="lt.2", order="decided_at.asc", limit=str(MAX_DRAFTS))
-    if not ideas: return FR.waiting(site_id, "content", "no approved ideas waiting")
-    for idea in ideas:
+    cfg = run.sites()[site_id]; site = run.ensure_site(cfg)
+    if site["mode"] == "paused": return FR.skipped(site_id, "content", "site paused")
+    w = wp.client(cfg); recover_topics(site_id); FR.close_finished(site_id)
+    ideas = sb.select("content_ideas", site_id=f"eq.{site_id}", status="eq.approved", order="decided_at.asc")      # attempts may be empty in old rows: count them here, not in the query
+    line = [i for i in ideas if (i.get("attempts") or 0) < MAX_TRIES]; stopped = [i for i in ideas if i not in line]
+    person = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"      # Write / Retry was pressed: stopped topics get another try
+    todo = (line + (stopped if person and limit is None else []))[:MAX_DRAFTS if limit is None else limit]
+    for i in stopped:
+        if i not in todo: FR.fail(site_id, f"content:topic:{i['id']}", f"topic stopped after {i.get('attempts')} tries: {FR.redact(i.get('error'), 300) or 'no reason was saved'}", {"title": i.get("title")})
+    if not todo: return None if stopped else FR.waiting(site_id, "content", "no approved ideas waiting")
+    more = len(line) - len([i for i in todo if i in line])
+    if more: FR.waiting(site_id, "content:queue", f"{more} more approved topic{'s' if more > 1 else ''} in line")
+    for idea in todo:
         tries = (idea.get("attempts") or 0) + 1
-        sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafting", "attempts": tries})
+        try: got = plan_status.claim("content_ideas", idea, plan_status.claim_note("Writing", dt.datetime.now(dt.timezone.utc)), {"status": "drafting", "attempts": tries})
+        except Exception as e: FR.fail(site_id, f"content:topic:{idea['id']}", e, {"title": idea.get("title")}); print("FAILED", idea["title"], e); continue
+        if got is None: print("another run is writing this one:", idea["title"]); continue
         plan_status.mark_idea(idea["id"], "drafting")
         try:
             row = write_one(site, idea, w)
-            sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafted", "error": None})
+            sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafted", "error": None}); FR.ok(site_id, f"content:topic:{idea['id']}")
             plan_status.mark_idea(idea["id"], "in_review", next((i for i in row["issues"] if str(i).startswith("Needs changes")), None), force=True)
             print("draft ready:", row["title"], "| grade", row["grade"], "| words", row["words"], "| issues", row["issues"])
+            if progress: progress()
         except Exception as e:
-            sb.update("content_ideas", {"id": idea["id"]}, {"status": "approved", "error": str(e)[:300]}); print("FAILED", idea["title"], e)
-            if tries >= 2: plan_status.mark_idea(idea["id"], "failed", plan_status.plain_reason(e))   # no more automatic tries
-            else: plan_status.mark_idea(idea["id"], "approved", force=True)                              # will be tried again at the next run
+            print("FAILED", idea["title"], FR.redact(e, 300))
+            try:
+                if topic_post(idea["id"]): sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafted", "error": None})      # the post was saved, only the last step failed: never write it twice
+                else: stop_or_retry(site_id, idea, tries, e, None)
+            except Exception as e2: FR.fail(site_id, f"content:topic:{idea['id']}", e, {"title": idea.get("title")}); print("topic state not saved, the next run repairs it:", str(e2)[:150])
 
 
 def live_check(p, url, static=False):
@@ -385,45 +531,130 @@ def live_check(p, url, static=False):
         print("live check failed:", str(e)[:150])
 
 
+def first_published(p, w):
+    """When this post first went live. A post that is live already (publish_url) keeps that date for ever: from its own row (SQL that sets it back to 'approved' leaves it there),
+    else from the publish log, else from the live page itself. None = this is the first time."""
+    if not p.get("publish_url"): return None
+    if p.get("published_at"): return p["published_at"]
+    try:
+        r = [x["published_at"] for x in sb.select("publish_log", post_id=f"eq.{p['id']}", select="published_at") if x.get("published_at")]
+        if r: return min(r, key=str)
+    except Exception as e: print("publish log not read:", str(e)[:100])
+    d = w.first_published(p) if hasattr(w, "first_published") else None
+    return d + "T12:00:00+00:00" if d else None
+
+
 def publish_one(site, w, p):
-    """Publish ONE approved post. Returns the live URL, or None if skipped (featured image missing). Raises on failure. Used by publish() and by publisher.py."""
+    """Publish ONE approved post, or update it when it is live already. Returns the live URL, or None if skipped (featured image missing). Raises on failure. Only publisher.publish_site calls this."""
+    now = dt.datetime.now(dt.timezone.utc).isoformat(); p = {**p, "published_at": first_published(p, w) or now}
+    p["issues"] = [i for i in (p.get("issues") or []) if not str(i).startswith(("Needs changes", "publisher gate"))]      # it passed this time
+    done = {"status": "published", "published_at": p["published_at"], "error": None}
     if getattr(w, "static", False):
         url, notes = w.publish_post(p)
-        sb.update("content_posts", {"id": p["id"]}, {"status": "published", "published_at": dt.datetime.now(dt.timezone.utc).isoformat(), "publish_url": url, "issues": (p.get("issues") or []) + notes})
+        sb.update("content_posts", {"id": p["id"]}, {**done, "publish_url": url, "issues": p["issues"] + notes})
         if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"}); plan_status.mark_idea(p["idea_id"], "published")
-        print("published:", p["title"], url, notes); live_check(p, url, static=True); return url
+        print("live:", p["title"], url, notes); live_check(p, url, static=True); return url
+    if not p.get("wp_post_id"): raise RuntimeError("The WordPress draft of this post is missing")
+    def ok(r):
+        if r.status_code in (404, 410): raise RuntimeError("The WordPress draft of this post is missing")
+        if not r.ok: raise RuntimeError(f"WordPress {r.status_code} on /posts: {r.text[:200]}")
+        return r
     if os.environ.get("FEATURED_REQUIRED", "1") == "1":
-        fm = requests.get(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, params={"context": "edit", "_fields": "featured_media"}, timeout=30).json().get("featured_media")
+        fm = ok(requests.get(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, params={"context": "edit", "_fields": "featured_media"}, timeout=30)).json().get("featured_media")
         if not fm:
             sb.update("content_posts", {"id": p["id"]}, {"error": "Featured image missing. Add it in WordPress; the post will publish at the next run."}); print("skipped, no featured image:", p["title"]); return None
-    r = requests.post(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, json={"status": "publish"}, timeout=60); r.raise_for_status()
-    sb.update("content_posts", {"id": p["id"]}, {"status": "published", "published_at": dt.datetime.now(dt.timezone.utc).isoformat(), "publish_url": r.json().get("link")})
+    r = ok(requests.post(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, json={"status": "publish"}, timeout=60))
+    sb.update("content_posts", {"id": p["id"]}, {**done, "publish_url": r.json().get("link"), "issues": p["issues"]})
     if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"}); plan_status.mark_idea(p["idea_id"], "published")
     print("published:", p["title"], r.json().get("link")); live_check(p, r.json().get("link")); return r.json().get("link")
 
 
 def publish(site_id):
-    from . import run, wp
-    cfg = run.sites()[site_id]; site = run.ensure_site(cfg); w = wp.client(cfg)
-    if site["mode"] == "paused": return print("site paused")
-    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat()
-    done = len(sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.published", published_at=f"gte.{since}", select="id"))
-    room = int(1 if site.get("posts_per_day") is None else site["posts_per_day"]) - done
-    if room <= 0: return FR.waiting(site_id, "content", "daily post limit reached")
-    for p in sb.select("content_posts", site_id=f"eq.{site_id}", status="eq.approved", order="approved_at.asc", limit=str(room)):
-        if (site.get("reviewer_required") or site.get("profile") == "medical") and not p.get("reviewed_at"): FR.waiting(site_id, f"content:post:{p['id']}", "skipped, not reviewed yet: " + str(p["title"]), {"title": p.get("title")}); continue
-        probs = lint(p["html"], site.get("banned_terms") or [], site.get("profile") == "medical")
-        if probs:
-            sb.update("content_posts", {"id": p["id"]}, {"status": "needs_changes", "issues": ["Needs changes: " + "; ".join(probs)[:900]]}); print("sent back:", p["title"], probs)
-            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "in_review", "Needs changes: " + "; ".join(probs)[:250], force=True)
-            continue
-        try: publish_one(site, w, p)
-        except Exception as e:
-            sb.update("content_posts", {"id": p["id"]}, {"error": str(e)[:300]}); print("PUBLISH FAILED", p["title"], e)
-            if p.get("idea_id"): plan_status.mark_idea(p["idea_id"], "failed", plan_status.plain_reason(e))
-            FR.fail(site_id, f"content:post:{p['id']}", e, {"title": p.get("title"), "domain": site.get("domain"), "template_url": site.get("template_url")})
+    """The owner pressed the button, or the evening run. Everything happens in publisher: one publish path, one set of gates, one daily cap, one log."""
+    from . import publisher
+    return publisher.publish_now(site_id)
 
 
-if __name__ == "__main__":
-    from . import run as _r
-    _r.each(sys.argv[2], {"write": write, "publish": publish}[sys.argv[1]], kinds=("wordpress", "static", "html"))
+def plan(site_id):
+    """Build the topic plan for the next 4 weeks. planner.generate writes its own status row (task 'content_plan')."""
+    from . import run, planner
+    if run.ensure_site(run.sites()[site_id]).get("mode") == "paused": return FR.waiting(site_id, "content_plan", "site paused: no plan was built")
+    before = (FR.latest(site_id, "content_plan") or {}).get("id")
+    try: return planner.generate(site_id, 4)
+    finally:
+        if (FR.latest(site_id, "content_plan") or {}).get("id") != before: FR.handled(site_id, "content_plan")      # already explained: run.each() must not write over it
+
+
+def _make_row(site_id, token, state, text):
+    """Status row of a "make" run. `detail` carries the run's token, so a second run can see that this one is still busy."""
+    r = FR.explain_full(text) if text else {}
+    return sb.insert("task_status", [{"site_id": site_id, "task": "content_make", "label": FR.label_for("content_make"), "state": state, "reason_code": r.get("code"), "reason_plain": r.get("plain"), "fix_hint": r.get("fix"),
+                                      "retry_action": None, "detail": "run " + token}])[0]
+def _make_busy(site_id, token, my_id):
+    """True when another "make" run for this site started before us and is still alive."""
+    now = dt.datetime.now(dt.timezone.utc); runs = {}
+    for r in sorted(sb.select("task_status", site_id=f"eq.{site_id}", task="eq.content_make", order="id.desc", limit="100"), key=lambda r: r["id"]):
+        if str(r.get("detail") or "").startswith("run "): runs.setdefault(r["detail"], [r["id"], None])[1] = r
+    return any(first < my_id and k != "run " + token and last["reason_code"] == "PREPARING" and now - dt.datetime.fromisoformat(str(last["created_at"]).replace("Z", "+00:00")) < dt.timedelta(minutes=MAKE_MINUTES) for k, (first, last) in runs.items())
+
+
+def pick_topics(site_id, n):
+    """Plan items to write next, best first."""
+    from . import planner
+    if hasattr(planner, "pick"): got = planner.pick(site_id, n)
+    else: got = sorted((r for r in sb.select("content_plan", site_id=f"eq.{site_id}", status="eq.suggested")), key=lambda r: (-float(r.get("score") or 0), r["id"]))[:n]
+    return [r["id"] if isinstance(r, dict) else r for r in got or []]
+
+
+def make(site_id):
+    """The "Prepare my posts" button: refresh the plan, take the best topics and write them, until as many posts as the owner asked for are waiting to be read.
+    Pressing twice makes nothing double: posts to read, topics being written and topics in line all count, and only one run per site works at a time."""
+    from . import run, wp, planner, publisher as P
+    cfg = run.sites()[site_id]; site = run.ensure_site(cfg)
+    if site["mode"] == "paused": return FR.waiting(site_id, "content_make", "site paused: no posts were prepared")
+    token = os.urandom(4).hex(); mine = _make_row(site_id, token, "waiting", "preparing posts: 0 of 0 ready")["id"]; FR.handled(site_id, "content_make"); time.sleep(MAKE_PAUSE)
+    if _make_busy(site_id, token, mine): sb.update("task_status", {"id": mine}, {"state": "ok", "reason_code": None, "reason_plain": None, "fix_hint": None}); return print("another run is preparing posts for this site")
+    end = ("ok", None)
+    try:
+        wp.client(cfg); recover_topics(site_id); FR.close_finished(site_id)      # a missing login is found before any topic is taken
+        want = max(1, min(7, int((P.owner_settings(site_id) or {}).get("prepare_count") or 3)))
+        unread = [p for p in sb.select("content_posts", site_id=f"eq.{site_id}") if p.get("status") in ("draft", "needs_changes") and not p.get("publish_url")]
+        ideas = lambda: sb.select("content_ideas", site_id=f"eq.{site_id}"); busy = [i for i in ideas() if i.get("status") == "drafting"]
+        in_line = lambda: [i for i in ideas() if i.get("status") == "approved" and (i.get("attempts") or 0) < MAX_TRIES]
+        room = want - len(unread) - len(busy)
+        if room <= 0: end = ("waiting", f"enough posts: {len(unread) + len(busy)} of {want}"); return
+        need = room - len(in_line()); plan_error = None; res = None
+        if need > 0:
+            try: res = planner.generate(site_id, 4)
+            except Exception as e: plan_error = e; print("plan not refreshed:", FR.redact(e, 200))      # the planner wrote the card; topics in line are still written
+            for pid in pick_topics(site_id, need + 10) if not plan_error else []:
+                if need <= 0: break
+                try: idea_id = planner.approve(pid)
+                except ValueError as e: print("topic left out:", e); continue
+                got = sb.select("content_ideas", id=f"eq.{idea_id}")
+                if got and got[0].get("status") == "approved" and (got[0].get("attempts") or 0) < MAX_TRIES: need -= 1      # an older topic with the same words may be written already
+        todo = min(room, len(in_line())); done = [0]
+        if todo:
+            def step(): done[0] += 1; _make_row(site_id, token, "waiting", f"preparing posts: {done[0]} of {todo} ready")
+            _make_row(site_id, token, "waiting", f"preparing posts: 0 of {todo} ready"); write(site_id, todo, step)
+        elif not plan_error and not (res or {}).get("reason"): end = ("waiting", "no new topic to write about")      # with a reason (no files yet) the planner's own row says it
+        if plan_error: raise plan_error
+    except Exception as e: end = ("failed", e); raise
+    finally:
+        if end[0] == "failed": FR.fail(site_id, "content_make", end[1], {"domain": site.get("domain")})
+        else: _make_row(site_id, token, *end)
+        plan_status.sync(site_id, site); FR.handled(site_id, "content_make")
+
+
+def named(fn, task):
+    """run.each() stores a run under the module name of its function: publishing must not write 'ok' over a failed 'content' (writing) card."""
+    def f(site_id): return fn(site_id)
+    f.__module__ = task; return f
+def main(argv):
+    from . import run, publisher
+    cmds = {"write": named(write, "content"), "publish": named(publisher.publish_now, "publisher"), "plan": named(plan, "content_plan"), "make": named(make, "content_make")}
+    if len(argv) != 2 or argv[0] not in cmds: raise SystemExit("usage: python -m seo_agent.content make|write|publish|plan <site id or all>")
+    run.each(argv[1], cmds[argv[0]], kinds=("wordpress", "static", "html"))
+
+
+if __name__ == "__main__": main(sys.argv[1:])
