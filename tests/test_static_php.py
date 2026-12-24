@@ -170,3 +170,10 @@ def test_landing_page_template_keeps_header_footer_and_not_cards(monkeypatch):
     assert "pcard" not in h and "Great doctor" not in h and "About the doctor" not in h  # no template cards, reviews, hero
     assert h.count("<h1>") == 1 and "Body text" in h and "Published 20 December 2026" in h
     assert h.index("</header>") < h.index("sab-post") < h.index("<footer")
+
+
+def test_noindex_template_never_makes_noindex_post(monkeypatch):
+    t = '<html><head><title>T</title><meta name="robots" content="noindex"/></head><body><header>H</header><!--SAB-CONTENT-->x<!--/SAB-CONTENT--><footer>F</footer></body></html>'
+    s = mk(monkeypatch, {"t.html": t.encode(), "blog.html": b"<!--SAB-POSTS-->", "sitemap.xml": SITEMAP.encode()}, template_url="https://x.in/t.html", post_layout="file", blog_index="/blog.html")
+    h = s.build_post_page({**POST, "published_at": "2026-12-20T10:00:00+00:00"}, "https://x.in/blog/my-post.html")
+    assert "noindex" not in h and h.count('name="robots"') == 1 and "index,follow" in h
