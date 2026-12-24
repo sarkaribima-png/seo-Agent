@@ -23,7 +23,11 @@ def ask(system, user, *, agent, site_id=None, max_tokens=2000, model=None, tempe
     except ImportError as e: raise LLMUnavailable("anthropic package missing") from e
     model = model or os.environ.get("SEO_MODEL", "claude-haiku-5-5"); t0 = time.time()
     kw = {"temperature": temperature} if temperature is not None else {}
-    r = anthropic.Anthropic().messages.create(model=model, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user if isinstance(user, str) else json.dumps(user)}], **kw)
+    call = lambda **k: anthropic.Anthropic().messages.create(model=model, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user if isinstance(user, str) else json.dumps(user)}], **k)
+    try: r = call(**kw)
+    except (TypeError, getattr(anthropic, "BadRequestError", TypeError)) as e:      # newer library versions / models no longer take `temperature`: ask again without it
+        if not kw or "temperature" not in str(e): raise
+        r = call()
     text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
     try:
         u = r.usage; sb.insert("llm_usage", [{"agent": agent, "site_id": site_id, "model": model, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
