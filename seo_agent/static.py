@@ -463,7 +463,7 @@ class Static(WP):
         rev = f'<p class="sab-meta">Medically reviewed by {_esc(self.site["reviewer_name"])}</p>' if self.site.get("reviewer_required") and self.site.get("reviewer_name") else ""
         try: shown = dt.date.fromisoformat(date).strftime("%d %B %Y").lstrip("0")
         except ValueError: shown = date
-        css = '<style>.sab-meta{color:#5b6470;font-size:.92rem;margin:.25rem 0 .6rem}</style>'
+        css = '<style>:where(.sab-meta){display:inline-block;color:#5b6470;font-size:.92rem;margin:.25rem 1rem .6rem 0}</style>'
         inner = f'{css}<article class="sab-post"><h1>{_esc(p["title"])}</h1><p class="sab-meta">Published {shown}</p>{rev}{hero}{p["html"]}</article>'
         m = re.search(r"<!--SAB-CONTENT-->.*?<!--/SAB-CONTENT-->", h, re.S)
         if m: h = h[:m.start()] + "<!--SAB-CONTENT-->" + inner + "<!--/SAB-CONTENT-->" + h[m.end():]
@@ -481,6 +481,7 @@ class Static(WP):
             else: h = h[:m.start()] + m.group(1) + inner + m.group(2) + h[m.end():]
         meta = p.get("meta_description") or ""; title = p.get("meta_title") or p["title"]; _, h = new_seo(h, title, meta)
         if not TITLE.search(h): h = _into_head(h, f"<title>{_esc(title)}</title>")
+        h = _put_meta(h, "name", "robots", "index,follow,max-image-preview:large", add=True)   # a template page may be noindex; a published post never is
         h = strip_rating_markup(h)   # template JSON-LD and Review / Rating microdata never reach a new post
         h = pin_post_urls(h, url, self.public_base, own_netloc, hosts, imgs[0]["url"] if imgs else None)
         h = _into_head(h, '<script type="application/ld+json">' + json.dumps(post_jsonld(p, url, date, imgs[0]["url"] if imgs else None), ensure_ascii=False).replace("</", "<\\/") + "</script>")
