@@ -36,9 +36,31 @@ def plain(html):
     return h.unescape(re.sub(r"<[^>]+>", " ", html or "")).replace(" ", " ")
 
 
-def lint(html, banned=(), medical=True):
+# Scripts written without spaces between words: there a "word" is an average number of characters.
+_TWO = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f]")      # Chinese, Japanese: about 2 characters per word
+_FIVE = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]")      # Thai, Lao, Burmese, Khmer: about 5 characters per word
+def spaceless(text):
+    """True when the text is mostly written in a script without spaces."""
+    t = text or ""; return (len(_TWO.findall(t)) + len(_FIVE.findall(t))) * 2 > len(re.findall(r"\w", t))
+def count_words(text):
+    """Words in a plain text, in any language. Normal text: what stands between spaces (exactly len(text.split()))."""
+    n = two = five = 0
+    for w in (text or "").split():
+        a, b = len(_TWO.findall(w)), len(_FIVE.findall(w))
+        if not a + b: n += 1; continue
+        two += a; five += b; n += len(re.findall(r"[A-Za-z0-9]+", w))
+    return n + round(two / 2) + round(five / 5)
+
+
+def lint(html, banned=(), medical=True, foreign=False):
     """Return a list of plain-language problems found in an HTML article."""
     t = plain(html); low = t.lower(); out = []
+    if foreign:      # the wording rules below are about English; what holds in every language stays
+        if re.search(r"<(strong|b)[ >]", html or "", re.I): out.append("contains bold text; remove it")
+        if re.search(r"<h1", html or "", re.I): out.append("contains an h1; use h2 and h3 only")
+        for b in list(banned) + (RISKY if medical else []):
+            if b and re.search(r"(?<![a-z0-9])" + re.escape(b.lower()) + r"(?![a-z0-9])", low): out.append(f"contains banned or risky term '{b}'")
+        return list(dict.fromkeys(out))[:12]
     if re.search(r"[—–]|\s--\s", t): out.append("contains em or en dashes; use a period, comma or colon")
     for w in STOCK:
         if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", low): out.append(f"uses AI-sounding phrase '{w}'")

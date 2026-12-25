@@ -1,4 +1,4 @@
-import sys, json, time, yaml, datetime as dt
+import os, sys, json, time, yaml, datetime as dt
 from . import db, drops, guard, sb
 def sites():
     """Sites from sites.yaml, plus every site added in the dashboard (database wins where it has a value)."""
@@ -95,6 +95,7 @@ def apply_rollbacks(site, w):
 def daily(site_id):
     from . import gsc, wp, propose
     site = sites()[site_id]; row = ensure_site(site); mode = row["mode"]
+    if site.get("type") == "cms": return print("hosted platform: page changes are made there by hand")
     if mode == "paused": return print("site paused from dashboard")
     c = db.conn(); w = wp.client(site)
     rows = gsc.pull(c, site); sb.upsert("gsc_daily", rows, "site_id,date,page,device"); print("gsc rows:", len(rows))
@@ -111,17 +112,20 @@ def daily(site_id):
         db.log_change(c, site_id, t["page"], "title", live, p, "rejected", err); return print("rejected by guardrails:", err)
     if (p["title"], p["meta"]) == (live["title"], live["meta"]): return print("no change needed", t["page"])
     pid = int(live["post_id"]) if live["post_id"] else None
-    prop = {"site_id": site_id, "page": t["page"], "post_id": pid, "kind": "title_meta", "needs_approval": False,
+    auto = bool(row.get("tech_auto_safe")) and not (row.get("profile") == "medical" or row.get("reviewer_required"))      # the owner approves every change, unless he switched automatic safe fixes on
+    prop = {"site_id": site_id, "page": t["page"], "post_id": pid, "kind": "title_meta", "needs_approval": not auto,
             "old": {"title": live["title"], "meta": live["meta"]}, "new": {"title": p["title"], "meta": p["meta"]},
             "reason": p["why"], "status": "pending"}
-    if mode == "live" and pid:
+    if mode == "live" and pid and auto:
         r = w.set_seo(pid, p["title"], p["meta"]); prop.update(status="applied", applied_at=now(), backup_id=r.get("backup_id"))
     ins = (propose.add(prop)[0] if hasattr(propose, "add") else sb.insert("proposals", [prop])[0])   # one open suggestion per page: no pile-up (propose.add)
     db.log_change(c, site_id, t["page"], "title", prop["old"], prop["new"], "applied" if prop["status"] == "applied" else "dry-run", p["why"])
     print(prop["status"], t["page"], "-> proposal", ins.get("id"))
 def audit_all(site_id):
     from . import wp
-    site = sites()[site_id]; ensure_site(site); w = wp.client(site); n = 0
+    site = sites()[site_id]; ensure_site(site)
+    if site.get("type") == "cms": return print("hosted platform: the website health check covers it")
+    w = wp.client(site); n = 0
     for pid in w.all_ids():
         try: a = w.audit(pid)
         except Exception as e: print("skip", pid, e); continue
@@ -131,10 +135,21 @@ def audit_all(site_id):
                   "words": a["words"], "images": a["images"], "images_no_alt": a["images_no_alt"],
                   "risky_claims": a["risky_claims"], "schema_issues": issues, "raw": a}]); n += 1
     print("audited pages:", n)
+def site_agent(site_id):
+    from . import site_agent as SA; return SA.run(site_id)
+def site_agent_daily(site_id):
+    """The website agent's daily turn, before the writing (only in the scheduled run). Whatever happens here, the writing goes on."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "schedule": return
+    from . import failure_reasons as FR
+    try: site_agent(site_id)
+    except (Exception, SystemExit) as e: print("website agent:", FR.redact(e, 200))
 def rollback(_ignored, proposal_id):
     from . import wp
     p = sb.select("proposals", id=f"eq.{proposal_id}")[0]; site_id = p["site_id"]; w = wp.client(sites()[site_id])
-    (w.rollback if p["kind"] == "title_meta" else w.rollback_mod)(p["post_id"], p["backup_id"]); sb.update("proposals", {"id": proposal_id}, {"status": "rolled_back"}); print("rolled back", proposal_id)
+    if p["kind"] == "tech_fix":
+        from . import technical_fixer; technical_fixer.undo(w, p, p["backup_id"])
+    else: (w.rollback if p["kind"] == "title_meta" else w.rollback_mod)(p["post_id"], p["backup_id"])
+    sb.update("proposals", {"id": proposal_id}, {"status": "rolled_back"}); print("rolled back", proposal_id)
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "rollback": rollback(None, int(sys.argv[3]))

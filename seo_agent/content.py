@@ -1,13 +1,13 @@
 """Phase 2: write drafts for approved ideas, make images, create WordPress drafts, publish approved posts.
-Run: python -m seo_agent.content make|write|publish|plan <site_id|all>
+Run: python -m seo_agent.content make|write|publish|plan|agent <site_id|all>
   make     "Prepare my posts": plan, choose the best topics, write them. Never publishes: a person approves every post
   write    drafts for approved topics      publish  approved posts go live now (publisher.publish_now: the one publish path)      plan  build the topic plan (planner.generate)"""
 import os, re, io, sys, json, time, base64, html as htmlmod, datetime as dt
 import requests
 from . import sb
 from . import failure_reasons as FR
-from . import draft_gates, plan_status
-from .humanize import RULES, lint, plain
+from . import draft_gates, plan_status, extras, plan_limits
+from .humanize import RULES, lint, plain, count_words, spaceless
 
 TARGET_GRADE = float(os.environ.get("READABILITY_TARGET", "5.5"))
 MAX_DRAFTS = int(os.environ.get("MAX_DRAFTS_PER_RUN", "2"))
@@ -99,12 +99,18 @@ def brain_context(site_id, profile):
     return {"facts_and_references": parts, "seo_rules": [f"{r['title']}: {r['rule']}" for r in rules][:20]}
 
 
+_WRITING = {"site": None}      # the site whose post is being written now: for the cost list only
 def claude(system, user, max_tokens=12000):
     """The only place in this file that calls the writing model."""
     import anthropic
     r = anthropic.Anthropic().messages.create(model=MODEL, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}])
+    try:
+        from . import llm
+        u = r.usage; sb.insert("llm_usage", [{"agent": "writer", "site_id": _WRITING["site"], "model": MODEL, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens, "cost_usd": llm._cost(MODEL, u.input_tokens, u.output_tokens), "stop_reason": getattr(r, "stop_reason", None)}])
+    except Exception as e: print("llm usage not logged:", str(e)[:100])
     return "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
-def ask(user, prev=""): return claude(SYS, user)
+def ask(user, prev="", max_tokens=12000): return claude(SYS, user, max_tokens)
+LONG = 20000      # most other languages need far more tokens than English for the same text
 
 
 HUM = """You are a careful human editor. Rewrite the article so it reads like a real person wrote it, not a machine. Keep every fact,
@@ -119,7 +125,7 @@ Reply with the article HTML only inside <article></article>."""
 def humanize_pass(art, banned, medical, target):
     new = tag(claude(HUM, art), "article")
     if not new: return art, False
-    w0, w1 = len(plain(art).split()), len(plain(new).split())
+    w0, w1 = count_words(plain(art)), count_words(plain(new))
     if grade(new) > max(TARGET_GRADE, grade(art)) or lint(new, banned, medical) or not (0.85 * w0 <= w1 <= 1.15 * w0): return art, False
     return new, True
 
@@ -130,17 +136,18 @@ def draft_article(site, idea, brain):
     base = {"site": {"niche": site.get("niche"), "profile": site.get("profile"), "brand_voice": site.get("brand_voice"), "banned_terms": banned},
             "brain": brain, "post": {"title_idea": idea["title"], "primary_keyword": idea["primary_keyword"],
             "secondary_keywords": idea.get("secondary_keywords"), "post_type": idea.get("post_type"), "search_intent": idea.get("intent"),
-            "target_words": target}}
+            "target_words": target}, **extras.brief(idea)}
+    foreign = extras.language(idea)      # the reading level and the "sounds machine-made" rules are for English
     best, feedback, prev = None, "", ""
     for attempt in range(3):
-        user = json.dumps(base) if not prev else json.dumps({**base, "task": "REVISE the article below. Keep the facts and headings. Fix every problem listed.",
-                                                           "problems": feedback, "previous_article": prev})
-        t = ask(user); art = tag(t, "article")
+        user = json.dumps(base, ensure_ascii=False) if not prev else json.dumps({**base, "task": "REVISE the article below. Keep the facts and headings. Fix every problem listed.",
+                                                           "problems": feedback, "previous_article": prev}, ensure_ascii=False)
+        t = ask(user, max_tokens=LONG) if foreign else ask(user); art = tag(t, "article")
         if not art: feedback = "You must return the <article> tag with HTML."; continue
-        g, words, issues = grade(art), len(plain(art).split()), lint(art, banned, medical)
+        g, words, issues = 0 if foreign else grade(art), count_words(plain(art)), lint(art, banned, medical, foreign=True) if foreign else lint(art, banned, medical)
         bad = []
         if g > TARGET_GRADE: bad.append(f"reading grade is {g}, must be {TARGET_GRADE} or lower: split long sentences (under 11 words on average), use simpler words")
-        if words < target * 0.85: bad.append(f"too short: {words} words, need about {target}")
+        if words < target * 0.85: bad.append(f"too short: {words} words, need about {target}" + (" (without spaces: 2 Chinese or Japanese characters, or 5 Thai, Lao, Khmer or Burmese ones, count as one word)" if spaceless(plain(art)) else ""))
         if words > target * 1.2: bad.append(f"too long: {words} words, need about {target}")
         bad += issues
         score = max(0, g - TARGET_GRADE) * 2 + len(issues) * 3 + (5 if words < target * 0.85 or words > target * 1.2 else 0)
@@ -149,9 +156,10 @@ def draft_article(site, idea, brain):
         if not bad: break
         feedback, prev = "; ".join(bad), art
     if not best: raise RuntimeError("Claude returned no article")
+    if foreign: return best
     try:
         new, ok = humanize_pass(best["art"], banned, medical, target)
-        if ok: best.update(art=new, grade=grade(new), words=len(plain(new).split()), issues=lint(new, banned, medical))
+        if ok: best.update(art=new, grade=grade(new), words=count_words(plain(new)), issues=lint(new, banned, medical))
         print("humanizer pass:", "applied" if ok else "skipped (rewrite broke a rule)")
     except Exception as e:
         print("humanizer pass failed:", str(e)[:150])
@@ -347,11 +355,11 @@ def fit_meta(site, idea, art, mt, md):
     G = draft_gates; T = lambda x: G.fit_text(x, G.TITLE_MIN, G.TITLE_MAX); D = lambda x: G.fit_text(x, G.META_MIN, G.META_MAX)
     mt, md = T(mt), D(md)
     if G.title_ok(site, mt) and G.meta_ok(site, md): return mt, md
-    why = []
-    if not G.title_ok(site, mt): why.append(f"title: has {len(mt)} characters, must have {G.TITLE_MIN} to {G.TITLE_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, mt)))
-    if not G.meta_ok(site, md): why.append(f"description: has {len(md)} characters, must have {G.META_MIN} to {G.META_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, md)))
+    why = []; wide = " (each Chinese, Japanese or Korean character counts as 2)" if G.width(mt + md) > len(mt + md) else ""
+    if not G.title_ok(site, mt): why.append(f"title: has {G.width(mt)} characters{wide}, must have {G.TITLE_MIN} to {G.TITLE_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, mt)))
+    if not G.meta_ok(site, md): why.append(f"description: has {G.width(md)} characters{wide}, must have {G.META_MIN} to {G.META_MAX}" + "".join(f"; may not say '{c}'" for c in G.claim_problems(site, md)))
     try:
-        t = claude(FIXMETA, json.dumps({"problems": why, "title": mt, "description": md, "topic": idea["title"], "primary_keyword": idea["primary_keyword"], "article": plain(art)[:3000]}), 600)
+        t = claude(FIXMETA, json.dumps({"problems": why, "title": mt, "description": md, **({"write_in_language": extras.language(idea)} if extras.language(idea) else {}), "topic": idea["title"], "primary_keyword": idea["primary_keyword"], "article": plain(art)[:3000]}, ensure_ascii=False), 1500 if extras.language(idea) else 600)
         a, b = T(tag(t, "meta_title")), D(tag(t, "meta_description"))
         if not G.title_ok(site, mt) and G.title_ok(site, a): mt = a
         if not G.meta_ok(site, md) and G.meta_ok(site, b): md = b
@@ -366,6 +374,7 @@ def draft_problems(site, row):
     for k, v in publisher.text_gates(site, row, sys.modules[__name__]).items():
         if not v["ok"] and not (k == "word_count" and not res["gates"]["word_count"]["ok"]) and not (k == "claims" and not (res["gates"]["claims"]["ok"] and res["gates"]["competitors"]["ok"])):
             out.append(draft_gates.plain_gate(k, v["detail"]))
+    if extras.language(row): out += extras.foreign_problems(site, row)
     return out
 
 
@@ -374,10 +383,10 @@ def repair(site, idea, brain, art, mt, md, reasons):
     tgt = int(idea.get("word_count") or 1200)
     ask_for = {"task": "REPAIR the article below. Fix EXACTLY the problems listed and change nothing else. Keep the headings, the facts and the HTML tags. Do not add facts or numbers. "
                        "To fix a link, remove the <a> tag and keep its words. Return all output tags.",
-               "problems": reasons, "target_words": tgt, "banned_terms": site.get("banned_terms") or [], "max_reading_grade": TARGET_GRADE,
+               "problems": reasons, "target_words": tgt, "banned_terms": site.get("banned_terms") or [], "max_reading_grade": TARGET_GRADE, **({"write_in_language": extras.language(idea)} if extras.language(idea) else {}),
                "post": {"title": idea["title"], "primary_keyword": idea["primary_keyword"]}, "meta_title": mt, "meta_description": md, "brain": brain, "previous_article": art}
     if any("link(s) to your own pages" in r for r in reasons): ask_for["pages_you_may_link_to"] = draft_gates.load_known_urls(site["id"])[:40]
-    t = ask(json.dumps(ask_for)); new = tag(t, "article")
+    t = json.dumps(ask_for, ensure_ascii=False); t = ask(t, max_tokens=LONG) if extras.language(idea) else ask(t); new = tag(t, "article")
     if not new: return None
     nums = lambda x: set(re.findall(r"\d+(?:[.,]\d+)*", x)); extra = nums(plain(new)) - nums(plain(art)) - nums(json.dumps([brain, idea["title"], idea["primary_keyword"]], default=str))
     if extra: print("repair not used: it added numbers that are not in our facts:", sorted(extra)[:5]); return None
@@ -386,12 +395,13 @@ def repair(site, idea, brain, art, mt, md, reasons):
 
 
 def write_one(site, idea, w):
+    _WRITING["site"] = site["id"]
     brain = brain_context(site["id"], site.get("profile")); static = getattr(w, "static", False)
     best = draft_article(site, idea, brain); t = best["t"]
     try: prompts = json.loads(tag(t, "image_prompts") or "[]")
     except ValueError: prompts = []
     if not prompts: prompts = [idea["primary_keyword"] + " concept", idea["title"] + " concept"]
-    raw, note = make_images(prompts, site.get("profile")); slug = slugify(tag(t, "slug") or idea["primary_keyword"]); imgs = []
+    raw, note = make_images(prompts, site.get("profile")); slug = slugify(tag(t, "slug") or idea["primary_keyword"]) or f"post-{idea['id']}"; imgs = []
     title = idea["title"]; logo = fetch_logo(site["id"]); color = site.get("brand_color") or "#2563eb"; pic_note = note
     for n, (b, p) in enumerate(raw):
         try:
@@ -405,8 +415,11 @@ def write_one(site, idea, w):
     elif pic_note: note = "Not every picture could be added to this post."
     body = lambda art: place_images(art, imgs[1:] if FEATURED_MODE == "banner" else imgs)
     mt, md = fit_meta(site, idea, best["art"], tag(t, "meta_title") or title, tag(t, "meta_description"))
+    if extras.language(idea):      # the topic is often typed in English: the headline comes from the writer
+        head = plain(tag(t, "title")).strip()[:150]; title = head if len(head) > 2 and not draft_gates.claim_problems(site, head) else mt or title
     if draft_gates.claim_problems(site, title) and draft_gates.title_ok(site, mt): title = mt      # a topic name with a claim word can never go live; the checked page title can
     row = {"site_id": site["id"], "idea_id": idea["id"], "title": title, "slug": slug, "html": body(best["art"]), "meta_title": mt, "meta_description": md, "target_words": idea.get("word_count"), "images": imgs}
+    if extras.language(idea): row["language"] = extras.language(idea)
     try:
         reasons = draft_problems(site, row)
         if reasons:
@@ -418,7 +431,7 @@ def write_one(site, idea, w):
                 print("after repair:", left or "all checks passed")
                 if len(left) < len(reasons): row, reasons = new, left      # keep the better version
     except Exception as e: reasons = ["The quality check could not run (" + str(e)[:80] + "), so a person must look at this draft."]      # fail closed
-    row.update(words=len(plain(row["html"]).split()), grade=grade(row["html"]), wp_post_id=None, status="needs_changes" if reasons else "draft")
+    row.update(words=count_words(plain(row["html"])), grade=None if row.get("language") else grade(row["html"]), wp_post_id=None, status="needs_changes" if reasons else "draft")
     if not static:   # a plain HTML site gets its page file when the post is published; WordPress gets a draft now
         cat = pick_category(w, site)
         r = requests.post(w.base + "/wp-json/wp/v2/posts", auth=w.auth, timeout=90,
@@ -428,7 +441,7 @@ def write_one(site, idea, w):
         try: w.set_seo(row["wp_post_id"], row["meta_title"], row["meta_description"])
         except Exception as e: note = (note + " | " if note else "") + f"seo meta failed: {str(e)[:120]}"
         if FEATURED_MODE != "banner": note = (note + " | " if note else "") + "Add the featured image in WordPress before approving"
-    row["issues"] = lint(row["html"], site.get("banned_terms") or [], site.get("profile") == "medical") + ([note] if note else []) + ([draft_gates.needs_changes_note({"reasons": reasons})] if reasons else [])
+    row["issues"] = ([f"Written in {row['language']}: the reading level was not measured, please read it with extra care"] + lint(row["html"], site.get("banned_terms") or [], site.get("profile") == "medical", foreign=True) if row.get("language") else lint(row["html"], site.get("banned_terms") or [], site.get("profile") == "medical")) + ([note] if note else []) + ([draft_gates.needs_changes_note({"reasons": reasons})] if reasons else [])
     row["publish_on"] = proposed_day(site, idea)
     try: saved = sb.insert("content_posts", [row])
     except Exception as e:
@@ -496,6 +509,8 @@ def write(site_id, limit=None, progress=None):
     if not todo: return None if stopped else FR.waiting(site_id, "content", "no approved ideas waiting")
     more = len(line) - len([i for i in todo if i in line])
     if more: FR.waiting(site_id, "content:queue", f"{more} more approved topic{'s' if more > 1 else ''} in line")
+    todo, why = plan_limits.trim(site_id, todo)      # the plan's posts per month; approved posts are never held back
+    if why: FR.waiting(site_id, "content:plan", why)
     for idea in todo:
         tries = (idea.get("attempts") or 0) + 1
         try: got = plan_status.claim("content_ideas", idea, plan_status.claim_note("Writing", dt.datetime.now(dt.timezone.utc)), {"status": "drafting", "attempts": tries})
@@ -510,16 +525,23 @@ def write(site_id, limit=None, progress=None):
             if progress: progress()
         except Exception as e:
             print("FAILED", idea["title"], FR.redact(e, 300))
+            if isinstance(e, extras.SourceError) and not e.temporary: tries = max(tries, MAX_TRIES); sb.update("content_ideas", {"id": idea["id"]}, {"attempts": tries})      # the same page gives the same answer: stop now and say why
             try:
                 if topic_post(idea["id"]): sb.update("content_ideas", {"id": idea["id"]}, {"status": "drafted", "error": None})      # the post was saved, only the last step failed: never write it twice
                 else: stop_or_retry(site_id, idea, tries, e, None)
             except Exception as e2: FR.fail(site_id, f"content:topic:{idea['id']}", e, {"title": idea.get("title")}); print("topic state not saved, the next run repairs it:", str(e2)[:150])
 
 
-def live_check(p, url, static=False):
-    """After publishing, open the live page and confirm the blog template and a single H1."""
+def live_check(p, url, static=False, cms=False):
+    """After publishing, open the live page and confirm the blog template and a single H1. A hosted platform has its own design and may show a post minutes later:
+    there only a success is noted (the check after one day reports an address that does not open)."""
     try:
         h = requests.get(url, params={"nc": os.urandom(3).hex()}, timeout=40).text
+        if cms:
+            first = re.search(r"<h2[^>]*>(.*?)</h2>", p["html"], re.S | re.I)
+            if first and plain(first.group(1)).strip()[:30] in htmlmod.unescape(h): sb.update("content_posts", {"id": p["id"]}, {"issues": (p.get("issues") or []) + ["live check: ok"]})
+            else: print("live check: the text does not show at the new address yet")
+            return
         probs = []
         if not static and TEMPLATE_MARKER not in h: probs.append("live page does not show the blog template")
         if len(re.findall(r"<h1[ >]", h, re.I)) != 1: probs.append("live page does not have exactly one H1")
@@ -549,16 +571,25 @@ def publish_one(site, w, p):
     now = dt.datetime.now(dt.timezone.utc).isoformat(); p = {**p, "published_at": first_published(p, w) or now}
     p["issues"] = [i for i in (p.get("issues") or []) if not str(i).startswith(("Needs changes", "publisher gate"))]      # it passed this time
     done = {"status": "published", "published_at": p["published_at"], "error": None}
+    cms = getattr(w, "cms", False)
     if getattr(w, "static", False):
         url, notes = w.publish_post(p)
-        sb.update("content_posts", {"id": p["id"]}, {**done, "publish_url": url, "issues": p["issues"] + notes})
+        sb.update("content_posts", {"id": p["id"]}, {**done, "publish_url": url, "issues": p["issues"] + notes, **({"remote_id": p["remote_id"]} if cms and p.get("remote_id") else {})}); p["issues"] = p["issues"] + notes
         if p.get("idea_id"): sb.update("content_ideas", {"id": p["idea_id"]}, {"status": "published"}); plan_status.mark_idea(p["idea_id"], "published")
-        print("live:", p["title"], url, notes); live_check(p, url, static=True); return url
+        print("live:", p["title"], url, notes); live_check(p, url, static=True, **({"cms": True} if cms else {})); return url
     if not p.get("wp_post_id"): raise RuntimeError("The WordPress draft of this post is missing")
     def ok(r):
         if r.status_code in (404, 410): raise RuntimeError("The WordPress draft of this post is missing")
         if not r.ok: raise RuntimeError(f"WordPress {r.status_code} on /posts: {r.text[:200]}")
         return r
+    # Text changed in our editor goes to WordPress ONCE per saved edit: `remote_id` remembers which one was sent. A text that was not changed here, or was changed
+    # in WordPress after we sent ours (for example while adding the main picture), is never written over.
+    sent = f"edit:{p.get('edited_at')}"
+    if p.get("edited_at") and p.get("remote_id") != sent:
+        ok(requests.post(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, json={"title": p["title"], "content": p["html"], "excerpt": p.get("meta_description") or ""}, timeout=60))
+        try: w.set_seo(p["wp_post_id"], p.get("meta_title"), p.get("meta_description"))
+        except Exception as e: p["issues"] = p["issues"] + ["The new Google title was not saved in WordPress: " + str(e)[:80]]
+        sb.update("content_posts", {"id": p["id"]}, {"remote_id": sent, "issues": p["issues"]})
     if os.environ.get("FEATURED_REQUIRED", "1") == "1":
         fm = ok(requests.get(f"{w.base}/wp-json/wp/v2/posts/{p['wp_post_id']}", auth=w.auth, params={"context": "edit", "_fields": "featured_media"}, timeout=30)).json().get("featured_media")
         if not fm:
@@ -652,9 +683,13 @@ def named(fn, task):
     f.__module__ = task; return f
 def main(argv):
     from . import run, publisher
-    cmds = {"write": named(write, "content"), "publish": named(publisher.publish_now, "publisher"), "plan": named(plan, "content_plan"), "make": named(make, "content_make")}
-    if len(argv) != 2 or argv[0] not in cmds: raise SystemExit("usage: python -m seo_agent.content make|write|publish|plan <site id or all>")
-    run.each(argv[1], cmds[argv[0]], kinds=("wordpress", "static", "html"))
+    def daily_write(site_id):      # the morning run also fills the autoblog; a button press writes only what was asked for
+        n = extras.autoblog(site_id) if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" else 0
+        try: return write(site_id, max(MAX_DRAFTS, n)) if n else write(site_id)
+        finally: run.site_agent_daily(site_id)      # after the posts: a long website scan must not hold them up
+    cmds = {"write": named(daily_write, "content"), "publish": named(publisher.publish_now, "publisher"), "plan": named(plan, "content_plan"), "make": named(make, "content_make"), "agent": named(run.site_agent, "site_agent")}
+    if len(argv) != 2 or argv[0] not in cmds: raise SystemExit("usage: python -m seo_agent.content make|write|publish|plan|agent <site id or all>")
+    run.each(argv[1], cmds[argv[0]], kinds=("wordpress", "static", "html", "cms"))
 
 
 if __name__ == "__main__": main(sys.argv[1:])

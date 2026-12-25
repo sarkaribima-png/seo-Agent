@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: SEO Agent Bridge
- * Description: Secure REST endpoints for the SEO agent: page audit, AIOSEO title/meta with backup, and reversible schema / section / internal-link / image alt text changes rendered at display time (page content is never overwritten).
- * Version: 0.4.0
+ * Description: Secure REST endpoints for the SEO agent: page audit, AIOSEO title/meta with backup, and reversible changes rendered at display time (schema, sections, links, image alt text, headings, social tags, canonical, redirects). Page content is never overwritten.
+ * Version: 0.5.0
  * Requires PHP: 7.4
  */
 if (!defined('ABSPATH')) exit;
@@ -11,24 +11,33 @@ final class SAB {
     const NS = 'seo-agent/v1';
     const BACKUP_META = '_sab_backups';
     const MODS_META = '_sab_mods';
+    const REDIRECTS = 'sab_redirects';
+    /** Changes of the finished page (kind 'tech'), plus the two older kinds the agent uses for its schema and link fixes. */
+    const TECH = ['social_tags', 'headings_fix', 'schema_add', 'link_fix', 'link_add', 'noindex_add', 'viewport_add', 'canonical_set', 'noindex_remove', 'mixed_https'];
 
     static function init() {
         add_action('rest_api_init', [__CLASS__, 'routes']);
         add_action('wp_head', [__CLASS__, 'print_schema'], 99);
         add_filter('the_content', [__CLASS__, 'render_content'], 999);
+        add_action('template_redirect', [__CLASS__, 'start_page'], 0);
+        add_action('init', function () { self::redirect(false); }, 1);
+        add_action('template_redirect', function () { if (is_404()) self::redirect(true); }, -10);
     }
 
     static function routes() {
         $can_read  = function () { return current_user_can('edit_pages'); };
         $can_write = function (WP_REST_Request $r) { $id = (int)$r['post_id']; return $id && current_user_can('edit_post', $id); };
         register_rest_route(self::NS, '/ping', ['methods' => 'GET', 'permission_callback' => $can_read,
-            'callback' => function () { return ['ok' => true, 'version' => '0.4.0', 'mods' => true, 'alt' => true, 'after_heading' => true, 'aioseo' => self::aioseo_ready()]; }]);
+            'callback' => function () { return ['ok' => true, 'version' => '0.5.0', 'mods' => true, 'alt' => true, 'after_heading' => true, 'tech' => self::TECH, 'redirects' => current_user_can('manage_options'), 'aioseo' => self::aioseo_ready()]; }]);
         register_rest_route(self::NS, '/audit/(?P<post_id>\d+)', ['methods' => 'GET', 'permission_callback' => $can_read, 'callback' => [__CLASS__, 'audit']]);
         register_rest_route(self::NS, '/missing-meta', ['methods' => 'GET', 'permission_callback' => $can_read, 'callback' => [__CLASS__, 'missing_meta']]);
         register_rest_route(self::NS, '/seo/(?P<post_id>\d+)', ['methods' => 'POST', 'permission_callback' => $can_write, 'callback' => [__CLASS__, 'set_seo']]);
         register_rest_route(self::NS, '/mod/(?P<post_id>\d+)', ['methods' => 'POST', 'permission_callback' => $can_write, 'callback' => [__CLASS__, 'add_mod']]);
         register_rest_route(self::NS, '/mod-rollback/(?P<post_id>\d+)', ['methods' => 'POST', 'permission_callback' => $can_write, 'callback' => [__CLASS__, 'rollback_mod']]);
         register_rest_route(self::NS, '/mods/(?P<post_id>\d+)', ['methods' => 'GET', 'permission_callback' => $can_read, 'callback' => function (WP_REST_Request $r) { return ['mods' => self::mods((int)$r['post_id'])]; }]);
+        $can_site = function () { return current_user_can('manage_options'); };      // redirects concern the whole website
+        register_rest_route(self::NS, '/redirects', ['methods' => 'POST', 'permission_callback' => $can_site, 'callback' => [__CLASS__, 'add_redirect']]);
+        register_rest_route(self::NS, '/redirects-rollback', ['methods' => 'POST', 'permission_callback' => $can_site, 'callback' => [__CLASS__, 'remove_redirect']]);
         register_rest_route(self::NS, '/rollback/(?P<post_id>\d+)', ['methods' => 'POST', 'permission_callback' => $can_write, 'callback' => [__CLASS__, 'rollback']]);
     }
 
@@ -87,6 +96,7 @@ final class SAB {
         if (!get_post($id)) return new WP_Error('sab_nf', 'post not found', ['status' => 404]);
         $data = self::clean_mod($kind, $p);
         if (is_wp_error($data)) return $data;
+        if ($kind === 'tech' && $data['fix_type'] === 'noindex_add' && (int)get_option('page_on_front') === $id) return new WP_Error('sab_rule', 'the home page cannot be hidden', ['status' => 400]);
         $all = self::mods($id); $next = 1; foreach ($all as $m) $next = max($next, (int)$m['id'] + 1);
         $all[] = ['id' => $next, 'kind' => $kind, 'data' => $data, 'ts' => time(), 'user' => get_current_user_id(), 'active' => true];
         update_post_meta($id, self::MODS_META, array_slice($all, -200)); self::purge($id);
@@ -95,7 +105,7 @@ final class SAB {
 
     static function clean_mod($kind, $p) {
         if ($kind === 'schema') {
-            $ld = $p['json_ld'] ?? null; if (!is_array($ld) || empty($ld['@type'])) return new WP_Error('sab_args', 'json_ld with @type required', ['status' => 400]);
+            $ld = $p['json_ld'] ?? null; if (!is_array($ld) || (empty($ld['@type']) && (empty($ld['@graph']) || !is_array($ld['@graph'])))) return new WP_Error('sab_args', 'json_ld with @type or @graph required', ['status' => 400]);
             if (empty($ld['@context'])) $ld = ['@context' => 'https://schema.org'] + $ld;
             $j = wp_json_encode($ld); if (strlen($j) > 20000) return new WP_Error('sab_len', 'schema too large', ['status' => 400]);
             if (preg_match('/aggregaterating|ratingvalue|reviewcount|"@type"\s*:\s*"review"/i', $j)) return new WP_Error('sab_rule', 'rating/review schema is not allowed', ['status' => 400]);
@@ -127,7 +137,8 @@ final class SAB {
             }
             return ['items' => $out];
         }
-        return new WP_Error('sab_args', 'kind must be schema, section, link or alt', ['status' => 400]);
+        if ($kind === 'tech') return self::clean_tech($p);
+        return new WP_Error('sab_args', 'kind must be schema, section, link, alt or tech', ['status' => 400]);
     }
 
     /** position: 'before_faq' | 'after_faq' | 'end' | ['after_heading' => 'Heading text', 'occurrence' => 1] */
@@ -149,6 +160,157 @@ final class SAB {
         if (!$hit) return new WP_Error('sab_nf', 'change not found', ['status' => 404]);
         update_post_meta($id, self::MODS_META, $all); self::purge($id);
         return ['ok' => true, 'removed' => $mid];
+    }
+
+    /* ---------- v0.5: changes of the finished page (kind 'tech') ---------- */
+    static function host($u) { return strtolower(preg_replace('/^www\./i', '', (string)parse_url((string)$u, PHP_URL_HOST))); }
+    static function own($u) { return is_string($u) && preg_match('#^https?://[^\s"\'<>]+$#', $u) && self::host($u) === self::host(home_url()); }
+
+    /** Nothing is taken over as raw HTML: only known names, plain text and addresses, and the tags are built here. */
+    static function clean_tech($p) {
+        $ft = $p['fix_type'] ?? ''; $d = is_array($p['data'] ?? null) ? $p['data'] : []; $bad = function ($m) { return new WP_Error('sab_args', $m, ['status' => 400]); };
+        if (!in_array($ft, self::TECH, true) || in_array($ft, ['schema_add', 'link_add'], true)) return $bad('unknown fix type');
+        if ($ft === 'social_tags') {
+            $ok = ['og:title', 'og:description', 'og:image', 'og:url', 'og:type', 'twitter:card']; $out = [];
+            foreach ((array)($d['tags'] ?? []) as $t) {
+                $n = $t[1] ?? ''; $v = $t[2] ?? null; if (!in_array($n, $ok, true) || !is_string($v)) return $bad('unknown social tag');
+                $v = trim(wp_strip_all_tags($v)); if ($v === '' || mb_strlen($v) > 500) return $bad('social tag is empty or too long');
+                if ($n === 'og:url' && !self::own($v)) return $bad('og:url must be on this site');
+                if ($n === 'og:image' && !preg_match('#^https?://[^\s"\'<>]+$#', $v)) return $bad('bad picture address');
+                $out[] = [strpos($n, 'og:') === 0 ? 'property' : 'name', $n, $v];
+            }
+            return $out ? ['fix_type' => $ft, 'tags' => $out] : $bad('no social tags');
+        }
+        if ($ft === 'headings_fix') {
+            $out = []; foreach ((array)($d['changes'] ?? []) as $c) {
+                if (!is_string($c['text'] ?? null) || !preg_match('/^h[1-6]$/', $c['from'] ?? '') || !preg_match('/^(h[1-6]|div)$/', $c['to'] ?? '')) return $bad('bad heading change');
+                $out[] = ['text' => mb_substr($c['text'], 0, 500), 'from' => $c['from'], 'to' => $c['to'], 'nth' => max(0, min(99, (int)($c['nth'] ?? 0)))];
+            }
+            return $out && count($out) <= 20 ? ['fix_type' => $ft, 'changes' => $out] : $bad('1 to 20 heading changes');
+        }
+        if ($ft === 'link_fix') {
+            $out = []; foreach ((array)($d['links'] ?? []) as $l) { $to = $l['to'] ?? null; if (!self::own($l['from'] ?? '') || ($to !== null && !self::own($to))) return $bad('links must stay on this site'); $out[] = ['from' => $l['from'], 'to' => $to]; }
+            return $out && count($out) <= 20 ? ['fix_type' => $ft, 'links' => $out] : $bad('1 to 20 links');
+        }
+        if ($ft === 'canonical_set') {
+            $u = preg_match('/^\s*<link\b[^>]*\bhref=(["\'])(.*?)\1[^>]*>\s*$/i', (string)($p['after'] ?? ''), $m) ? html_entity_decode($m[2], ENT_QUOTES) : '';
+            return self::own($u) ? ['fix_type' => $ft, 'href' => $u] : $bad('canonical must be on this site');
+        }
+        return ['fix_type' => $ft];
+    }
+
+    static function start_page() {
+        if (is_admin() || is_feed() || !is_singular()) return; $id = get_queried_object_id(); $mods = $id ? self::active($id, 'tech') : [];
+        if (!$mods) return; $url = get_permalink($id); $home = home_url();
+        ob_start(function ($h) use ($mods, $url, $home) { try { return self::render_page($h, $mods, $url, $home); } catch (\Throwable $e) { return $h; } });      // a problem here must never cost the visitor the page
+    }
+
+    /** Applies the changes to the whole page. Any step that fails leaves the page as it was. Pure function. */
+    static function render_page($h, $mods, $url, $home) {
+        if (!is_string($h) || stripos($h, '</head>') === false) return $h;
+        foreach ($mods as $m) { $n = self::tech_apply($h, $m['data'], $url, $home); if (is_string($n) && $n !== '') $h = $n; }
+        return $h;
+    }
+    static function in_head($h, $tag) { $i = stripos($h, '</head>'); return substr($h, 0, $i) . $tag . "\n" . substr($h, $i); }
+    /** Runs $fn on the page without scripts, styles and comments. */
+    static function outside($h, $fn) {
+        $parts = preg_split('#(<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->)#is', $h, -1, PREG_SPLIT_DELIM_CAPTURE); if ($parts === false) return $h;
+        foreach ($parts as $i => $p) if ($i % 2 === 0) { $n = $fn($p); if (is_string($n)) $parts[$i] = $n; }
+        return implode('', $parts);
+    }
+    static function attr($tag, $name) { return preg_match('/\s' . $name . '\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i', $tag, $m) ? html_entity_decode($m[1] !== '' ? $m[1] : ($m[2] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8') : null; }
+
+    static function tech_apply($h, $d, $url, $home) {
+        $canon = '/<link\b(?=[^>]*\brel=["\']canonical["\'])[^>]*>/i'; $robots = '/<meta\b(?=[^>]*\bname=["\']robots["\'])[^>]*>/i';
+        switch ($d['fix_type']) {
+            case 'social_tags':
+                $have = []; if (preg_match_all('/<meta\b[^>]*>/i', $h, $all)) foreach ($all[0] as $t) if (trim((string)self::attr($t, 'content')) !== '') $have[strtolower((string)(self::attr($t, 'property') ?? self::attr($t, 'name')))] = true;
+                $add = ''; foreach ($d['tags'] as $t) if (empty($have[$t[1]])) $add .= '<meta ' . $t[0] . '="' . $t[1] . '" content="' . esc_attr($t[2]) . "\">\n";
+                return $add === '' ? $h : self::in_head($h, rtrim($add));
+            case 'noindex_add': return self::in_head($h, '<meta name="robots" content="noindex,follow" data-sab="noindex">');
+            case 'noindex_remove': return preg_replace_callback($robots, function ($m) { return stripos($m[0], 'noindex') !== false ? '' : $m[0]; }, $h);
+            case 'viewport_add': return preg_match('/<meta\b[^>]*\bname=["\']viewport["\']/i', $h) ? $h : self::in_head($h, '<meta name="viewport" content="width=device-width, initial-scale=1">');
+            case 'canonical_set': return self::in_head((string)preg_replace($canon, '', $h), '<link rel="canonical" href="' . esc_url($d['href']) . '">');
+            case 'mixed_https':
+                $own = preg_quote(self::host($home), '#');
+                return self::outside($h, function ($p) use ($own) { return preg_replace_callback('#\s(?:src|href|data-src|data-srcset|srcset|poster|content|action)\s*=\s*(["\'])[^"\']*?\1#i', function ($m) use ($own) { return preg_replace('#http://((?:www\.)?' . $own . ')(?=[/"\'\s?\#,]|$)#i', 'https://$1', $m[0]); }, $p); });
+            case 'headings_fix':
+                $seen = []; return self::outside($h, function ($p) use ($d, &$seen) {
+                    return preg_replace_callback('#<h([1-6])\b((?:"[^"]*"|\'[^\']*\'|[^\'">])*)>(.*?)</h\1\s*>#is', function ($m) use ($d, &$seen) {
+                        $t = self::norm_text(preg_replace('/<[^>]+>/', ' ', $m[3])); $k = 'h' . $m[1] . '|' . $t; $n = $seen[$k] ?? 0; $seen[$k] = $n + 1;
+                        foreach ($d['changes'] as $c) if ($c['from'] === 'h' . $m[1] && $c['nth'] === $n && self::norm_text($c['text']) === $t) return '<' . $c['to'] . ' data-sab-was="h' . $m[1] . '"' . $m[2] . '>' . $m[3] . '</' . $c['to'] . '>';
+                        return $m[0];
+                    }, $p);
+                });
+            case 'link_fix':
+                return self::outside($h, function ($p) use ($d, $url) {
+                    return preg_replace_callback('#(<a\b(?:"[^"]*"|\'[^\']*\'|[^\'">])*>)(.*?)</a\s*>#is', function ($m) use ($d, $url) {
+                        $href = self::attr($m[1], 'href'); if ($href === null || $href === '') return $m[0]; $full = self::abs_url($href, $url);
+                        foreach ($d['links'] as $l) if (self::same_url($full, $l['from'])) {
+                            if ($l['to'] === null) return '<span data-sab="unlinked">' . $m[2] . '</span>';
+                            $f = parse_url($full, PHP_URL_FRAGMENT); $to = esc_url($l['to'] . ($f ? '#' . $f : ''));
+                            return preg_replace_callback('/\shref\s*=\s*(?:"[^"]*"|\'[^\']*\')/i', function () use ($to) { return ' data-sab="link" href="' . $to . '"'; }, $m[1], 1) . $m[2] . '</a>';
+                        }
+                        return $m[0];
+                    }, $p);
+                });
+        }
+        return $h;
+    }
+
+    static function same_url($a, $b) {
+        $f = function ($u) { $p = parse_url($u); return [strtolower(preg_replace('/^www\./i', '', $p['host'] ?? '')), ($p['path'] ?? '') === '' ? '/' : $p['path'], $p['query'] ?? '']; };
+        return parse_url($a) !== false && parse_url($b) !== false && $f($a) === $f($b);
+    }
+    /** Full address of a link on the page $page. Pure function. */
+    static function abs_url($h, $page) {
+        $h = trim($h); if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $h)) return $h; $p = parse_url($page); $root = ($p['scheme'] ?? 'https') . '://' . ($p['host'] ?? '') . (isset($p['port']) ? ':' . $p['port'] : ''); $path = $p['path'] ?? '/';
+        if (strpos($h, '//') === 0) return ($p['scheme'] ?? 'https') . ':' . $h;
+        if ($h[0] === '#') return $root . $path . $h; if ($h[0] === '?') return $root . $path . $h;
+        if ($h[0] !== '/') $h = preg_replace('#[^/]*$#', '', $path) . $h;
+        preg_match('/^([^?#]*)(.*)$/s', $h, $m); $out = []; foreach (explode('/', $m[1]) as $i => $x) { if ($x === '..') { if (count($out) > 1) array_pop($out); } elseif ($x !== '.') $out[] = $x; }
+        if (preg_match('#(^|/)\.\.?$#', $m[1])) $out[] = '';
+        return $root . '/' . ltrim(implode('/', $out), '/') . $m[2];
+    }
+
+    /* ---------- v0.5: redirects ---------- */
+    static function redirects() { $r = get_option(self::REDIRECTS, []); return is_array($r) ? $r : []; }
+    static function path_key($p) { return strtolower(trim(rawurldecode((string)$p), '/')); }
+    /** The active redirect for this path, or null. Pure function. */
+    static function match_redirect($rows, $path, $on404) {
+        $k = self::path_key($path); if ($k === '') return null;
+        foreach ($rows as $r) if (!empty($r['active']) && !empty($r['only_404']) === (bool)$on404 && self::path_key($r['from']) === $k) return $r;
+        return null;
+    }
+    /** Why this redirect is not possible, or ''. Pure function. */
+    static function redirect_problem($rows, $from, $to) {
+        if (!is_string($from) || !preg_match('#^/[A-Za-z0-9/_.~-]+$#', $from) || self::path_key($from) === '') return 'bad old address';
+        if (preg_match('#^/+(wp-admin|wp-login|wp-json|wp-content|wp-includes|wp-cron|xmlrpc)#i', $from)) return 'this address belongs to WordPress';
+        if (!self::own($to)) return 'the new address must be on this site';
+        $a = self::path_key($from); $b = self::path_key((string)parse_url($to, PHP_URL_PATH)); if ($a === $b) return 'the old and the new address are the same';
+        foreach ($rows as $r) if (!empty($r['active'])) {
+            if (self::path_key($r['from']) === $a) return 'there is already a redirect for this address';
+            if (self::path_key($r['from']) === $b || self::path_key((string)parse_url($r['to'], PHP_URL_PATH)) === $a) return 'this would run into another redirect';
+        }
+        return count($rows) >= 500 ? 'too many redirects' : '';
+    }
+    static function add_redirect(WP_REST_Request $r) {
+        $p = $r->get_json_params(); $rows = self::redirects(); $why = self::redirect_problem($rows, $p['from'] ?? null, $p['to'] ?? null);
+        if ($why !== '') return new WP_Error('sab_rule', $why, ['status' => 400]);
+        $id = 1; foreach ($rows as $x) $id = max($id, (int)$x['id'] + 1);
+        $rows[] = ['id' => $id, 'from' => $p['from'], 'to' => esc_url_raw($p['to']), 'only_404' => !empty($p['only_404']), 'ts' => time(), 'user' => get_current_user_id(), 'active' => true];
+        update_option(self::REDIRECTS, $rows, true); do_action('litespeed_purge_url', $p['from']); return ['ok' => true, 'mod_id' => $id];
+    }
+    static function remove_redirect(WP_REST_Request $r) {
+        $id = (int)($r->get_json_params()['id'] ?? 0); $rows = self::redirects(); $hit = false;
+        foreach ($rows as &$x) if ((int)$x['id'] === $id) { $x['active'] = false; $x['off'] = time(); $hit = true; } unset($x);
+        if (!$hit) return new WP_Error('sab_nf', 'redirect not found', ['status' => 404]);
+        update_option(self::REDIRECTS, $rows, true); return ['ok' => true, 'removed' => $id];
+    }
+    static function redirect($on404) {
+        if (is_admin() || (defined('REST_REQUEST') && REST_REQUEST) || (defined('DOING_CRON') && DOING_CRON) || !in_array($_SERVER['REQUEST_METHOD'] ?? '', ['GET', 'HEAD'], true)) return;
+        $rows = self::redirects(); if (!$rows) return; $u = explode('?', (string)($_SERVER['REQUEST_URI'] ?? ''), 2); $r = self::match_redirect($rows, $u[0], $on404); if (!$r) return;
+        wp_redirect($r['to'] . (!empty($u[1]) && strpos($r['to'], '?') === false ? '?' . $u[1] : ''), 301, 'SEO Agent Bridge'); exit;
     }
 
     static function print_schema() {

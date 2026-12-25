@@ -2,7 +2,7 @@
 
 ## Project context (read first)
 - Owner speaks Hinglish; owner-facing text is simple Hinglish. Internal/structured fields stay English.
-- Stack: Python agent on GitHub Actions (repo `seo-agent`), Supabase (Postgres, RLS authenticated-only, agent uses service_role), Next.js dashboard on Vercel (repo `seo-dashboard`), WordPress plugin `seo-agent-bridge` v0.3.1, FTP/SFTP adapter (`seo_agent/static.py`) for plain HTML sites.
+- Stack: Python agent on GitHub Actions (repo `seo-agent`), Supabase (Postgres, RLS authenticated-only, agent uses service_role), Next.js dashboard on Vercel (repo `seo-dashboard`), WordPress plugin `seo-agent-bridge` v0.5.0, FTP/SFTP adapter (`seo_agent/static.py`) for plain HTML sites.
 - Sites: `kalosa` (kalosa.in, WordPress, medical/plastic surgery, reviewer gate ON: Dr. Ashish Khare), `khare` (drashishkhareplasticsurgeon.com, static HTML via FTP), plus any site added from the dashboard Sites page. 10-15 sites are expected.
 - Live-change path: every change is a row in `proposals` (pending -> approved by a human -> applied by the next workflow run, with backup/rollback). Agents NEVER write to a live site directly.
 - Data sources that exist today: Google Search Console (`gsc_daily`, `rank_daily`, `tracked_keywords`), built-in page audit (`page_audits`), competitor watch, optional DataForSEO SERP (OFF by default). NOT connected: GA4, Ahrefs API, PageSpeed (unless the Technical Auditor adds it). Missing data is written as `DATA NOT AVAILABLE`.
@@ -26,6 +26,7 @@ INPUT: ek issue (code, url, detail), us page ka live data (title, meta, H1, pehl
 CLASSIFICATION (code me fixed hai, Claude ise badal nahi sakta):
 - SAFE: title/meta missing ya long, alt text missing, viewport missing, canonical missing/relative/http (sirf page ka apna https URL), JSON-LD syntax error, robots.txt me Sitemap line, own-site mixed content http -> https.
 - RISKY (hamesha approval): noindex hatana, canonical dusre URL/domain se hatana, multiple canonical, robots.txt me Disallow hatana. Sirf-instruction (agent apply nahi karta): redirects, http/www redirect, 4xx/5xx, deletions, URL change, sitemap, naya robots.txt.
+- Rules se bante hain, Claude kabhi nahi (`seo_agent/site_fixes.py`): SAFE = social tags, schema sirf page ke dikhne wale facts se. RISKY (padh kar approve, kabhi auto nahi) = headings, link fix / naya internal link, 301 redirect, noindex, duplicate page ka canonical. Saaf jawab na ho to haath se karne ke steps.
 - Auto-approve sirf: SAFE + High confidence + site par `tech_auto_safe=true` + site medical/reviewer_required NAHI. Medical site par kuch bhi auto nahi; title/meta/alt par reviewer gate rehta hai.
 
 OUTPUT (strict JSON, ek fix): {"fix_type", "target_url", "before", "after", "rationale", "confidence": "High|Medium|Low", "evidence"}.

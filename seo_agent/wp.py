@@ -23,6 +23,16 @@ def secret(name):
             _warned.add(name); print(f"note: {name}: using the login saved in the dashboard; an older GitHub secret with the same name is ignored (you can delete it)")
         return v
     return old
+ADDRESS_CHANGED = "The address was changed. Save the key again under Connections."
+def secret_for(name, address):
+    """secret(), for a key that is sent to an address people can change in a browser (sites.cms, site_settings_owner.tools). A key saved in the dashboard belongs to the address it was
+    tested with: any other address gets nothing. Keys from the environment or SECRETS_JSON were put there by the web helper and are not checked."""
+    v = secret(name)
+    if not v or _from_vault(name) != v: return v
+    if (os.environ.get("SEO_SECRETS_PREFER") or "").strip().lower() == "env" and (os.environ.get(name) or _from_json(name)): return v      # taken from the environment
+    from .vault import tested_address
+    if not address or tested_address(name) != address: raise RuntimeError(ADDRESS_CHANGED)
+    return v
 class WP:
     def __init__(self, site):
         p = site.get("secrets_prefix") or site["id"].upper(); self.base = site["wp_base"].rstrip("/")
@@ -52,6 +62,16 @@ class WP:
         return self._req("POST", f"/mod/{int(post_id)}", json={"kind": kind, **data})
     def rollback_mod(self, post_id, mod_id):
         return self._req("POST", f"/mod-rollback/{int(post_id)}", json={"mod_id": int(mod_id)})
+    def caps(self):
+        """What the installed helper plugin can do ({} when it is missing or old)."""
+        if not hasattr(self, "_caps"):
+            try: self._caps = self._req("GET", "/ping")
+            except Exception: self._caps = {}
+        return self._caps
+    def tech_types(self): return set(self.caps().get("tech") or [])
+    def redirects_ok(self): return self.caps().get("redirects") is True      # needs plugin 0.5.0 and a login that may change site settings
+    def add_redirect(self, data): return self._req("POST", "/redirects", json=data)
+    def remove_redirect(self, rid): return self._req("POST", "/redirects-rollback", json={"id": int(rid)})
     def page_text(self, url):
         h = requests.get(url, params={"nc": os.urandom(3).hex()}, timeout=30, headers={"User-Agent": "Mozilla/5.0"}).text
         h = re.sub(r"(?is)<(script|style|noscript|nav|header|footer)[^>]*>.*?</\1>", " ", h)
@@ -81,4 +101,7 @@ def client(site):
     if site.get("type") in ("static", "html"):
         from .static import Static
         return Static(site)
+    if site.get("type") == "cms":      # Shopify, Ghost, Webflow, webhook
+        from .cms import CMS
+        return CMS(site)
     return WP(site)

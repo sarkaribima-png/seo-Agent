@@ -30,13 +30,14 @@ TASK_LABEL = {
     "orchestrator": "The weekly plan was not made", "technical_fixer": "Website fixes were not applied", "evaluator": "The performance review did not finish",
     "offpage": "Off-site tasks were not created", "strategist": "The strategy update did not finish", "run": "A daily check did not finish",
     "content_make": "Your posts were not prepared", "draft": "A written post needs changes", "pictures": "A post has no pictures",
-    "content_plan": "The content plan was not built", "planner": "The content plan was not built",
+    "site_agent": "The website agent did not finish",
+    "content_plan": "The content plan was not built", "planner": "The content plan was not built", "autoblog": "Autoblog added no new topics",
 }
 # Dashboard Retry button -> existing /api/content-run command.
-RETRY_COMMAND = {"content_make": "make", "publisher": "publisher", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
+RETRY_COMMAND = {"site_agent": "agent", "content_make": "make", "publisher": "publisher", "content": "write", "rank": "rank", "track": "track", "watch": "watch", "serp": "serp", "postperf": "postperf",
                  "onpage": "onpage", "briefs": "briefs", "keywords": "keywords", "tech_audit": "tech", "report": "report", "orchestrator": "plan",
                  "technical_fixer": "fixer", "evaluator": "evaluate", "content_plan": "contentplan", "planner": "contentplan"}
-CONTENT_RUN_COMMANDS = {"make", "write", "publish", "publisher", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate", "contentplan"}
+CONTENT_RUN_COMMANDS = {"agent", "make", "write", "publish", "publisher", "rank", "track", "watch", "serp", "postperf", "onpage", "briefs", "keywords", "tech", "report", "plan", "fixer", "evaluate", "contentplan"}
 
 
 def base_task(task): return str(task or "").split(":", 1)[0]
@@ -62,7 +63,7 @@ def _text(x):
     if isinstance(x, BaseException):
         parts, e, seen = [], x, 0
         while e is not None and seen < 4:
-            parts.append(f"{type(e).__name__}: {e}"); e = e.__cause__ or e.__context__; seen += 1
+            parts.append(f"{type(e).__name__}: {e}"); e = e.__cause__ or (None if e.__suppress_context__ else e.__context__); seen += 1      # "raise ... from None": the first text was left out on purpose
         return " | ".join(parts)
     return str(x)
 
@@ -87,7 +88,7 @@ _const = lambda s: (lambda m, c: s)
 RULES = [
     # --- one post or topic that stopped (these carry another reason inside, so they come first) ----------------------------------------
     _R("TOPIC_STOPPED", "failed", r"topic stopped after (\d+) tries: (.*)",
-       lambda m, c: f"{_title(c, 'A topic')} could not be written after {m.group(1)} tries. Last problem: {explain_full(m.group(2), c)['plain']}", lambda m, c: explain_full(m.group(2), c)["fix"] if explain_full(m.group(2), c)["code"] != UNKNOWN else "Press Retry to try once more.",
+       lambda m, c: f"{_title(c, 'A topic')} could not be written after {m.group(1)} tries. Last problem: {explain_full(m.group(2), c)['plain']}" if not explain_full(m.group(2), c)["code"].startswith("SOURCE_") else f"{_title(c, 'A topic')} was not written. {explain_full(m.group(2), c)['plain']}", lambda m, c: explain_full(m.group(2), c)["fix"] if explain_full(m.group(2), c)["code"] != UNKNOWN else "Press Retry to try once more.",
        lambda m, t, c: redact(m.group(2), 300)),
     _R("RUN_CUT_OFF", "failed", r"the writing run was cut off",
        lambda m, c: "The writing stopped half-way (the run was cut off).", lambda m, c: "Press Retry to write it again.", None),
@@ -101,6 +102,70 @@ RULES = [
        lambda m, t, c: redact(t, 300)),
     _R("WP_DRAFT_MISSING", "failed", r"WordPress draft of this post is missing",
        lambda m, c: f"{_title(c)} could not go live because its draft no longer exists in WordPress.", lambda m, c: "Open the post and choose Rewrite. A new draft is made for you.", None),
+    # --- the source page of an article the owner asked for --------------------------------------------------------------------------
+    _R("SOURCE_YOUTUBE", "failed", r"YouTube address cannot be read here",
+       lambda m, c: "A YouTube video cannot be used as a source page.", lambda m, c: "Open the video, copy its transcript, and start the article again with the transcript as source text.", None),
+    _R("SOURCE_NOT_PUBLIC", "failed", r"source page address is not a public web page",
+       lambda m, c: "The source address is not a public web page.", lambda m, c: "Start the article again with an address that anyone can open, or paste the text instead.", None),
+    _R("SOURCE_NO_TEXT", "failed", r"source page has no readable text",
+       lambda m, c: "The source page has no text that can be read.", lambda m, c: "Start the article again and paste the text instead of the address.", None),
+    _R("SOURCE_UNREADABLE", "failed", r"The source page (?:could not be opened|did not answer|redirects too often)",
+       lambda m, c: "The source page could not be opened.", lambda m, c: "Check that the address opens in your browser, then press Retry. You can also start the article again and paste the text.",
+       lambda m, t, c: redact(t, 200)),
+    # --- autoblog --------------------------------------------------------------------------------------------------------------------
+    _R("AUTOBLOG_FULL", "waiting", r"(\d+) posts are waiting for you to read, so no new ones",
+       lambda m, c: f"{m.group(1)} posts are waiting for you to read or are being written, so autoblog started no new ones.", lambda m, c: "Read and approve the posts that are ready. Autoblog goes on by itself after that."),
+    _R("AUTOBLOG_KEYWORDS_USED", "waiting", r"every keyword in your autoblog list has been used",
+       lambda m, c: "Every keyword in your autoblog list has been used.", lambda m, c: "Add more keywords to the list."),
+    _R("AUTOBLOG_NO_NEWS", "waiting", r"nothing in the news feed fits",
+       lambda m, c: "Nothing new in the news feed fits this website today.", lambda m, c: "Nothing to do. Autoblog looks again on its next day."),
+    _R("AUTOBLOG_NO_OPPORTUNITY", "waiting", r"CiteStream has no new opportunity",
+       lambda m, c: "CiteStream has no new idea for an article at the moment.", lambda m, c: "Nothing to do. Autoblog looks again on its next day."),
+    _R("AUTOBLOG_NO_SOURCE", "failed", r"Choose where the autoblog topics come from",
+       lambda m, c: "Autoblog does not know where to take its topics from.", lambda m, c: "Open the autoblog settings, choose where the topics come from and save.", None),
+    _R("FEED_PROBLEM", "failed", r"The news feed (?:address|could not|did not|redirects|uses a format|is too large)",
+       lambda m, c: "The news feed for autoblog could not be read.", lambda m, c: "Check the feed address in the autoblog settings. It must be a public RSS or Atom address.",
+       lambda m, t, c: redact(t, 200)),
+    _R("CITESTREAM_NOT_CONNECTED", "failed", r"CiteStream is not connected|CiteStream address must be|CiteStream does not know this brand",
+       lambda m, c: "CiteStream is not connected correctly for this website.", lambda m, c: "Open Connections and check the CiteStream address, brand id and key.", lambda m, t, c: redact(t, 200)),
+    _R("CITESTREAM_KEY_REFUSED", "failed", r"CiteStream refused the key",
+       lambda m, c: "CiteStream refused the key.", lambda m, c: "Make a new key in CiteStream and save it under Connections.", None),
+    _R("CITESTREAM_ERROR", "failed", r"CiteStream did not answer",
+       lambda m, c: "CiteStream did not answer.", lambda m, c: "Check that CiteStream is online. Autoblog tries again at the next run.", lambda m, t, c: redact(t, 200)),
+    # --- hosted platforms (Shopify, Ghost, Webflow, webhook) ---------------------------------------------------------------------------
+    _R("KEY_ADDRESS_CHANGED", "failed", r"The address was changed\. Save the key again",
+       lambda m, c: "The address was changed after the key was saved, so the key was not used.", lambda m, c: "Open Connections, check the address and save the key again. Then press Retry.", None),
+    _R("CMS_NOT_SET_UP", "failed", r"Choose the platform of this website",
+       lambda m, c: "We do not know yet which platform this website runs on.", lambda m, c: "Open Connections, choose the platform and save.", None),
+    _R("CMS_KEY_MISSING", "failed", r"The (Shopify|Ghost|Webflow|Webhook) key of this website is missing",
+       lambda m, c: f"The {m.group(1)} key was never added {_site_word(c)}.", lambda m, c: "Open Connections, add the key and press Test connection. Then press Retry.", None),
+    _R("CMS_SHOP_OTHER_ORG", "failed", r"shop_not_permitted|Shopify gave no access",
+       lambda m, c: "Shopify gave no access, because the app and the shop do not belong to the same Shopify organisation or the app is not installed.", lambda m, c: "Install the app in this shop, or make it in the organisation that owns the shop. Then save its details under Connections.", None),
+    _R("CMS_PERMISSION_MISSING", "failed", r"(Shopify|Webflow) refused the key[^|]{0,20}: it needs permission",
+       lambda m, c: f"The {m.group(1)} key is not allowed to read and write blog posts.", lambda m, c: f"Give the key permission to read and write blog content in {m.group(1)}, save it under Connections, then press Retry.", lambda m, t, c: redact(t, 200)),
+    _R("CMS_KEY_REFUSED", "failed", r"(Shopify|Ghost|Webflow|Webhook) refused the key",
+       lambda m, c: "The receiving service refused our message." if m.group(1).lower() == "webhook" else f"{m.group(1)} refused the key, so the post could not go live.",
+       lambda m, c: "Check the address and the signing key under Connections, then press Retry." if m.group(1).lower() == "webhook" else f"Make a new key in {m.group(1)}, save it under Connections and press Test connection. Then press Retry.", lambda m, t, c: redact(t, 200)),
+    _R("CMS_FIELD_MISSING", "failed", r"Webflow needs a value for: ([^|]*?)\. Make these",
+       lambda m, c: f"Your Webflow collection has required fields that we cannot fill: {redact(m.group(1), 150)}.", lambda m, c: "Make these fields optional in Webflow, then press Retry.", None),
+    _R("CMS_NO_TEXT_FIELD", "failed", r"Webflow collection has no rich text field",
+       lambda m, c: "Your Webflow collection has no field for the article text.", lambda m, c: "Add a Rich Text field to the collection in Webflow, or choose the right field under Connections. Then press Retry.", None),
+    _R("CMS_COLLECTION_NOT_FOUND", "failed", r"Webflow collection (?:id is missing|was not found)",
+       lambda m, c: "The Webflow collection for your posts was not found.", lambda m, c: "Copy the collection id again from Webflow and save it under Connections. Then press Retry.", None),
+    _R("CMS_BLOG_NOT_FOUND", "failed", r"blog was not found in the Shopify store",
+       lambda m, c: "The blog for your posts was not found in the Shopify store.", lambda m, c: "Check the blog name under Connections, or make a blog in Shopify. Then press Retry.", None),
+    _R("CMS_ADDRESS_TAKEN", "failed", r"(?:address /\S+|this address) is already used by another article there",
+       lambda m, c: "Another article on your website already uses this address.", lambda m, c: "Rename or remove the other article on the platform, then press Retry.", lambda m, t, c: redact(t, 200)),
+    _R("CMS_ADDRESS_WRONG", "failed", r"Shopify address must look like|(?:Ghost|Webflow|Webhook|Shopify) address (?:must|sends|pattern)|Ghost gave an answer we cannot read|Ghost answered with an error \(code 404\)",
+       lambda m, c: "The platform address saved for this website is not right.", lambda m, c: "Open Connections, correct the address and press Test connection. Then press Retry.", lambda m, t, c: redact(t, 200)),
+    _R("CMS_BUSY", "failed", r"(Shopify|Ghost|Webflow|Webhook) is busy",
+       lambda m, c: "The platform of your website is very busy right now.", lambda m, c: "Nothing is lost. The post is tried again at the next run.", None),
+    _R("WEBHOOK_ERROR", "failed", r"Webhook (?:did not answer|answered with an error)",
+       lambda m, c: "The service that receives your posts (webhook) did not accept the post.", lambda m, c: "Check that it is switched on and that its address under Connections is right, then press Retry.", lambda m, t, c: redact(t, 240)),
+    _R("CMS_ERROR", "failed", r"(Shopify|Ghost|Webflow) (?:did not answer|answered with an error|gave an answer we cannot read)",
+       lambda m, c: f"{m.group(1)} did not accept the post.", lambda m, c: "Press Retry in a few minutes. If it keeps failing, copy the details and send them to your web helper.", lambda m, t, c: redact(t, 240)),
+    _R("CMS_PICTURE_STORE", "failed", r"the picture store answered",
+       lambda m, c: "The pictures of the post could not be saved.", lambda m, c: "Ask your web helper to finish the latest database update, then choose Rewrite if you want pictures.", lambda m, t, c: redact(t, 200)),
     # --- skipped by design: Waiting, never Failed ---------------------------------------------------------------------------------
     _R("OUTSIDE_WINDOW", "waiting", r"outside publish window\D*(\d+)\D+(\d+)",
        lambda m, c: f"Posts only go live between {_hours(m)}, and it is outside that time now.", lambda m, c: "Nothing to do. It will go out by itself at the next open time slot."),
@@ -114,6 +179,8 @@ RULES = [
        lambda m, c: f"{_title(c)} goes live on {_day(m.group(1))}.", lambda m, c: "Nothing to do. You can change the date on the post."),
     _R("PREPARING", "waiting", r"preparing posts: (\d+) of (\d+) ready",
        lambda m, c: f"Your posts are being prepared: {m.group(1)} of {m.group(2)} ready.", lambda m, c: "Nothing to do. This takes a few minutes for each post."),
+    _R("SITE_AGENT_RUNNING", "waiting", r"site agent running: (.*)",
+       lambda m, c: redact(m.group(1), 200), lambda m, c: "Nothing to do. This takes a few minutes."),
     _R("ENOUGH_TO_READ", "waiting", r"enough posts: (\d+) of (\d+)",
        lambda m, c: f"{m.group(1)} post(s) are already waiting for you or being written, and you asked for {m.group(2)}.", lambda m, c: "Read and approve the posts that are ready, or raise the number of posts, then press Prepare my posts."),
     _R("NO_NEW_TOPIC", "waiting", r"no new topic to write about",
@@ -126,6 +193,12 @@ RULES = [
        lambda m, c: f"{m.group(1)} more approved topic(s) are in line. Only a few posts are written in each run.", lambda m, c: "Nothing to do. They are written in the next runs."),
     _R("NO_APPROVED_IDEAS", "waiting", r"no approved ideas waiting",
        lambda m, c: "There is no approved topic to write about yet.", lambda m, c: "Open the Weekly plan and approve a topic. The next post is written after that."),
+    _R("PLAN_LIMIT", "waiting", r"plan limit for this month: (\d+) of (\d+) posts",
+       lambda m, c: f"Your plan includes {m.group(2)} posts a month and {m.group(1)} have been written, so no new posts are written this month. Posts you approved still go live.", lambda m, c: "Writing starts again on the 1st. To write more now, open Plan and usage and choose a bigger plan."),
+    _R("PLAN_TRIAL_ENDED", "waiting", r"plan trial has ended",
+       lambda m, c: "Your trial has ended, so no new posts are written. Posts you approved still go live.", lambda m, c: "Open Plan and usage and choose a plan. Writing continues after that."),
+    _R("PLAN_ON_HOLD", "waiting", r"plan on hold",
+       lambda m, c: "This account is on hold, so no new posts are written. Posts you approved still go live.", lambda m, c: "Open Plan and usage to see how to switch the account on again."),
     _R("SITE_PAUSED", "skipped", r"site paused|paused: no publishing",
        lambda m, c: "This site is paused, so nothing runs for it.", lambda m, c: "Switch the site back on when you want work to continue."),
     _R("NOT_PUBLISHED_SKIPPED", "waiting", r"not published \(publish_one skipped",
@@ -223,7 +296,7 @@ RULES = [
 
     # --- publishing quality gates ------------------------------------------------------------------------------------------------
     _R("QUALITY_CHECK_FAILED", "failed", r"publisher gate (\w+)",
-       lambda m, c: f"{_title(c)} did not pass an automatic quality check, so it was not published.", lambda m, c: "Open the post to see what is wrong, then choose Rewrite.",
+       lambda m, c: f"{_title(c)} did not pass an automatic quality check, so it was not published.", lambda m, c: "Open the post to see what is wrong, then change the text yourself or choose Rewrite.",
        lambda m, t, c: redact(t, 240)),
     _R("SAFETY_REFUSED", "failed", r"RISKY fix was auto-approved|banned term|competitor name|ranking or guarantee claim|Rating or Review schema",
        lambda m, c: "The agent stopped a change because it broke a safety rule for this site.", lambda m, c: "Nothing was changed. Open the item and edit the wording or choose a different fix.", lambda m, t, c: redact(t, 200)),

@@ -133,6 +133,18 @@ def check_ftp(proto, host, user, pw, port=None, root="public_html", blog_path="b
     return {"ok": True, "summary": "Connected. The agent can reach the website files.", "steps": steps, "fix": ""}
 
 
+def check_cms(cms, key, sec, domain=None, site=None):
+    """Shopify, Ghost, Webflow or a webhook: reads only, nothing is changed or sent. site: use the saved keys of this site (only for the address they were saved for)."""
+    from .cms import CMS
+    from .failure_reasons import explain_full
+    try: steps = CMS(site).check() if site else CMS({"id": "check", "domain": domain, "cms": cms}, key or "", sec or "").check() if key or sec else None
+    except Exception as e:
+        r = explain_full(e); text = scrub(e, [key, sec]) if isinstance(e, RuntimeError) else "Unexpected answer."
+        return {"ok": False, "summary": r["plain"], "steps": [{"name": "Connection", "ok": False, "detail": text}], "fix": r["fix"].replace(" Then press Retry.", "").replace(", then press Retry.", ".")}
+    if steps is None: return {"ok": False, "summary": "Enter the key of the platform.", "steps": [], "fix": "Add the key under Connections."}
+    return {"ok": True, "summary": "Connected. Approved posts can go to this website.", "steps": [{"name": n, "ok": True, "detail": d} for n, d in steps], "fix": ""}
+
+
 def check_template(url):
     if not url: return None
     u = url.strip(); p = urlparse(u)
@@ -148,15 +160,16 @@ def check_template(url):
 
 
 def check(cfg):
-    """cfg: type 'wordpress'|'html'|'php', base, wp_user, wp_app_password | ftp_protocol, ftp_host, ftp_user, ftp_password, ftp_port, ftp_root, blog_path, template_url."""
+    """cfg: type 'cms' with cms (the saved settings), cms_key, cms_secret, domain; or type 'wordpress'|'html'|'php', base, wp_user, wp_app_password | ftp_protocol, ftp_host, ftp_user, ftp_password, ftp_port, ftp_root, blog_path, template_url."""
     t = (cfg.get("type") or "wordpress").lower()
     if t == "wordpress": r = check_wordpress(cfg.get("base"), cfg.get("wp_user"), cfg.get("wp_app_password"))
+    elif t == "cms": r = check_cms(cfg.get("cms"), cfg.get("cms_key"), cfg.get("cms_secret"), cfg.get("domain"), cfg.get("site"))
     else: r = check_ftp(cfg.get("ftp_protocol"), cfg.get("ftp_host"), cfg.get("ftp_user"), cfg.get("ftp_password"), cfg.get("ftp_port"), cfg.get("ftp_root", "public_html"), cfg.get("blog_path"))
-    tp = check_template(cfg.get("template_url")) if t != "wordpress" else None
+    tp = check_template(cfg.get("template_url")) if t not in ("wordpress", "cms") else None
     if tp:
         r["steps"].append(tp)
         if not tp["ok"]: r["ok"] = False; r["summary"] += " The template page needs attention."; r["fix"] = (r.get("fix") or "") + " Check the template page address."
-    vals = [cfg.get(k) for k in ("wp_user", "wp_app_password", "ftp_user", "ftp_password")]
+    vals = [cfg.get(k) for k in ("wp_user", "wp_app_password", "ftp_user", "ftp_password", "cms_key", "cms_secret")]
     for s in r["steps"]: s["detail"] = scrub(s["detail"], vals)
     r["summary"] = scrub(r["summary"], vals); r["fix"] = scrub(r.get("fix", ""), vals)
     return r
@@ -167,10 +180,10 @@ def main(argv):
     if len(argv) != 1: print(__doc__); return 2
     site = run.sites().get(argv[0])
     if not site: print("Unknown site."); return 1
-    def v(k): return vault.from_vault(f"{(site.get('secrets_prefix') or site['id'].upper())}_{ {'wp_user':'WP_USER','wp_app_password':'WP_APP_PASSWORD','ftp_host':'FTP_HOST','ftp_user':'FTP_USER','ftp_password':'FTP_PASSWORD'}[k] }")
-    cfg = {"type": "wordpress" if site.get("type", "wordpress") == "wordpress" else "html", "base": site.get("wp_base"), "ftp_protocol": site.get("ftp_protocol"),
+    def v(k): return vault.from_vault(f"{(site.get('secrets_prefix') or site['id'].upper())}_{k.upper()}")
+    typ = site.get("type", "wordpress"); cfg = {"type": typ if typ in ("wordpress", "cms") else "html", "cms": site.get("cms"), "domain": site.get("domain"), "base": site.get("wp_base"), "ftp_protocol": site.get("ftp_protocol"),
            "ftp_port": site.get("ftp_port"), "ftp_root": site.get("ftp_root", "public_html"), "blog_path": site.get("blog_path"), "template_url": site.get("template_url"),
-           **{k: v(k) for k in vault.KINDS}}
+           **({"site": site} if typ == "cms" else {}), **{k: v(k) for k in vault.KINDS if k not in ("citestream_key", "gmb_key")}}
     r = check(cfg); print(r["summary"]); [print(" -", s["name"] + ":", s["detail"]) for s in r["steps"]]
     if r["fix"]: print("What to do:", r["fix"])
     return 0 if r["ok"] else 1

@@ -6,11 +6,17 @@ from urllib.parse import urlparse, urljoin
 import requests
 from .wp import WP, secret
 from . import placement
+from .humanize import plain, count_words
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 FTP_TIMEOUT = int(os.environ.get("FTP_TIMEOUT", "180"))   # seconds without an answer; shared hosts can be slow with pictures
 RISKY = re.compile(r"(?i)\b(guarantee[ds]?|100\s?%|no risk|risk[- ]free|cure[ds]?|miracle|best (?:doctor|surgeon|clinic)|number one|#1)\b")
 
+
+_last_id = 0
+def new_id():
+    """Number of a change and its backup: the time in milliseconds, never the same twice in one run."""
+    global _last_id; _last_id = max(_last_id + 1, int(time.time() * 1000)); return _last_id
 
 # ---------- transport ----------
 class Remote:
@@ -32,6 +38,9 @@ class Remote:
         except Exception as e:
             if "550" in str(e) or "No such file" in str(e) or isinstance(e, FileNotFoundError) or "not found" in str(e).lower(): return None
             raise
+    def delete(self, path):
+        if self._sftp: self._sftp.remove(path)
+        else: self.c.delete(path)
     def mkdirs(self, d):
         parts = [p for p in d.split("/") if p]; cur = "/" if d.startswith("/") else ""
         for p in parts:
@@ -360,6 +369,26 @@ def put_card(h, card, is_post, extra_classes=()):
     return h, "replaced"
 
 
+# ---------- redirects in .htaccess (pure): one marked block at the top, one rule per redirect, nothing else in the file is touched ----------
+HT_BEGIN, HT_END = "# BEGIN SEO TOOL REDIRECTS (made by the SEO tool, use the dashboard to undo)", "# END SEO TOOL REDIRECTS"
+HT_BLOCK = re.compile(re.escape(HT_BEGIN) + r"\r?\n(.*?)" + re.escape(HT_END) + r"\r?\n?", re.S)
+HT_RULE = re.compile(r"# sab:(\d+)\r?\nRewriteRule \^(\S+)/\?\$ (\S+) \[R=301,L\]\r?\n")
+def ht_rules(t): m = HT_BLOCK.search(t); return [(int(a), "/" + re.sub(r"\\(.)", r"\1", b), c) for a, b, c in HT_RULE.findall(m.group(1))] if m else []
+def _ht_write(t, rules):
+    rest = HT_BLOCK.sub("", t, count=1)
+    if not rules: return rest
+    return HT_BEGIN + "\n<IfModule mod_rewrite.c>\nRewriteEngine On\n" + "".join(f"# sab:{i}\nRewriteRule ^{re.escape(p.strip('/'))}/?$ {to} [R=301,L]\n" for i, p, to in rules) + "</IfModule>\n" + HT_END + "\n" + rest
+def ht_add(t, mid, path, to):
+    if not re.fullmatch(r"/[A-Za-z0-9/_.~-]+", path) or not path.strip("/") or not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9/_.~%-]*", to): raise RuntimeError("this address cannot be redirected automatically")
+    rules = ht_rules(t); key = lambda p: p.strip("/").lower()
+    if any(key(p) == key(path) for _, p, _ in rules): raise RuntimeError("there is already a redirect for this address")
+    if key(urlparse(to).path) == key(path) or any(key(urlparse(x).path) == key(path) for _, _, x in rules) or any(key(p) == key(urlparse(to).path) for _, p, _ in rules): raise RuntimeError("this redirect would run into another redirect")
+    return _ht_write(t, rules + [(mid, path, to)])
+def ht_remove(t, mid):
+    rules = ht_rules(t); left = [r for r in rules if r[0] != int(mid)]
+    if len(left) == len(rules): raise RuntimeError("the redirect was not found in the file (already removed?)")
+    return _ht_write(t, left)
+
 # ---------- the client ----------
 class Static(WP):
     static = True
@@ -467,15 +496,15 @@ class Static(WP):
                 "images_no_alt": sum(1 for i in imgs if not (i.get("alt") or "").strip()), "risky_claims": sorted({m.group(0).lower() for m in RISKY.finditer(text)}), "schema": sch}
     # -- write side
     def set_seo(self, pid, title, meta):
-        url, f, h, enc = self._load(pid); orig = h.encode(enc, "replace"); old, new = new_seo(h, title, meta); mid = int(time.time() * 1000)
+        url, f, h, enc = self._load(pid); orig = h.encode(enc, "replace"); old, new = new_seo(h, title, meta); mid = new_id()
         self._save(f, new, enc, orig, mid); self._rem().write(posixpath.join(self.root, ".sab", f"{mid}.json"), json.dumps({"pid": pid, "tags": old}).encode())
         return {"backup_id": mid}
     def rollback(self, pid, backup_id):
         url, f, h, enc = self._load(pid); b = self._rem().read(posixpath.join(self.root, ".sab", f"{int(backup_id)}.json"))
         if b is None: raise RuntimeError("backup not found on the server")
-        self._save(f, put_tags(h, json.loads(b)["tags"]), enc, h.encode(enc, "replace"), int(time.time() * 1000)); return {"ok": True}
+        self._save(f, put_tags(h, json.loads(b)["tags"]), enc, h.encode(enc, "replace"), new_id()); return {"ok": True}
     def add_mod(self, pid, kind, data):
-        url, f, h, enc = self._load(pid); orig = h.encode(enc, "replace"); mid = int(time.time() * 1000)
+        url, f, h, enc = self._load(pid); orig = h.encode(enc, "replace"); mid = new_id()
         if kind == "schema": new = add_schema(h, mid, data["json_ld"])
         elif kind == "link": new = add_link(h, mid, data["anchor"], data["url"], self.host)
         elif kind == "alt":
@@ -497,7 +526,44 @@ class Static(WP):
         url, f, h, enc = self._load(pid); aj = self._rem().read(posixpath.join(self.root, ".sab", f"{int(mod_id)}.alt.json"))
         new, changed = revert_alt(h, json.loads(aj)) if aj is not None else remove_mod(h, int(mod_id))
         if not changed: raise RuntimeError("the change was not found in the file (already removed?)")
-        self._save(f, new, enc, h.encode(enc, "replace"), int(time.time() * 1000)); return {"ok": True}
+        self._save(f, new, enc, h.encode(enc, "replace"), new_id()); return {"ok": True}
+    # -- redirects: .htaccess, only where the server reads it; the site is checked right after and the old file comes back when anything looks wrong
+    def _ht(self): return posixpath.join(self.root, ".htaccess")
+    def redirects_ok(self):
+        if not hasattr(self, "_ht_ok"):
+            self._ht_ok = False
+            if not urlparse(self.base).path.strip("/"):
+                try: self._ht_ok = self._rem().read(self._ht()) is not None or bool(re.search(r"(?i)apache|litespeed", requests.get(self.base + "/", timeout=30, headers=UA).headers.get("Server") or ""))
+                except Exception: pass
+        return self._ht_ok
+    def _loads(self, url):
+        for k in range(3):
+            try:
+                if requests.get(url, params={"nc": os.urandom(3).hex()}, timeout=30, headers=UA).status_code == 200: return True
+            except requests.RequestException: pass
+            if k < 2: time.sleep(float(os.environ.get("HT_WAIT", "2")))
+        return False
+    def _ht_change(self, make, pages):
+        """Write a new .htaccess and make sure that the site still answers; otherwise the old one is put back and checked."""
+        f = self._ht(); old = self._rem().read(f); mid = new_id(); new = make((old or b"").decode("latin-1"), mid).encode("latin-1")
+        bad = next((u for u in pages if not self._loads(u)), None)
+        if bad: raise RuntimeError(f"{bad} does not load right now, so nothing was changed")
+        if old is not None: self._rem().write(posixpath.join(self.root, ".sab", f"{mid}.htaccess.bak"), old)
+        def back():
+            for k in range(3):
+                try: self._rem().write(f, old) if old is not None else self._rem().delete(f); return
+                except Exception:
+                    if k == 2: raise
+                    self.reset()
+        try: self._rem().write(f, new); fine = all(self._loads(u) for u in pages)
+        except Exception as e:
+            back(); raise RuntimeError(f"the redirect file could not be saved, the old one is back: {str(e)[:120]}")
+        if not fine:
+            back(); ok = self._loads(pages[0])
+            raise RuntimeError("the website did not answer after the redirect was added. The old file was put back" + (" and the website works." if ok else ", but the website still does not answer. Please check it now."))
+        return {"mod_id": mid}
+    def add_redirect(self, data): return self._ht_change(lambda t, mid: ht_add(t, mid, data["from"], data["to"]), [self.base + "/", data["to"]])
+    def remove_redirect(self, rid): self._ht_change(lambda t, mid: ht_remove(t, rid), [self.base + "/"]); return {"ok": True}
     # -- blog posts
     def upload_image(self, data, name):
         path = posixpath.join(self.root, self.blog, "images", name); self._rem().write(path, data); return f"{self.public_base}/{self.blog}/images/{name}"
@@ -562,7 +628,7 @@ class Static(WP):
     def _card(self, p, url):
         """HTML of the blog-list card for a post. Site column card_html (placeholders {url} {title} {desc} {img} {date} {read} {cat}) matches the site's own card design; default is a plain card."""
         imgs = p.get("images") or []; img = imgs[0]["url"] if imgs else (self.site.get("default_image") or "")
-        words = len(re.sub(r"<[^>]+>", " ", p.get("html") or "").split()); d = (p.get("published_at") or dt.datetime.now(dt.timezone.utc).isoformat())[:10]
+        words = count_words(plain(p.get("html"))); d = (p.get("published_at") or dt.datetime.now(dt.timezone.utc).isoformat())[:10]
         try: date = dt.date.fromisoformat(d).strftime("%d %b %Y")
         except ValueError: date = d
         vals = {"{url}": _esc(url), "{title}": _esc(p["title"]), "{desc}": _esc(p.get("meta_description") or ""), "{img}": _esc(img), "{date}": date,
@@ -621,7 +687,7 @@ class Static(WP):
             if mark not in t: return "blog index not updated: put <!--SAB-POSTS--> in the blog index page where the list should start"
             new = new.replace(mark, mark + "\n" + card, 1)
         if new != t:
-            if how == "replaced": r.write(posixpath.join(self.root, ".sab", f"{int(time.time() * 1000)}.bak"), b)
+            if how == "replaced": r.write(posixpath.join(self.root, ".sab", f"{new_id()}.bak"), b)
             r.write(ix, new.encode(enc, "xmlcharrefreplace"))
         if how == "listed": return "the blog list already links to this post in its own design, so its entry was not changed"
     def publish_post(self, p):

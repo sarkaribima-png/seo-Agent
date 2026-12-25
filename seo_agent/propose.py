@@ -31,7 +31,7 @@ def disc(prop):
     k, n = prop.get("kind"), (prop.get("new") or {})
     if k in ("title_meta", "alt_text"): return ""
     if k == "internal_link": return str(n.get("url") or "").rstrip("/").lower()
-    if k == "tech_fix": return f"{n.get('fix_type') or ''}|{n.get('code') or ''}"
+    if k == "tech_fix": return f"{n.get('fix_type') or ''}|{n.get('code') or ''}" + (f"|{(n.get('data') or {}).get('url')}" if n.get("fix_type") == "link_add" else "")      # one page can get links to several others
     return _stable(n)
 
 def open_duplicates(prop, store=None):

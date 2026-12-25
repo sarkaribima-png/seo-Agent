@@ -160,4 +160,4 @@ if __name__ == "__main__":
     a = sys.argv[1:]; kw = None
     if "--keyword" in a: i = a.index("--keyword"); kw = " ".join(a[i + 1:]); a = a[:i]
     lim = int(a[1]) if len(a) > 1 and a[1].isdigit() else None
-    _r.each(a[0], lambda sid: run(sid, lim, kw), kinds=("wordpress", "static", "html"))
+    _r.each(a[0], lambda sid: run(sid, lim, kw), kinds=("wordpress", "static", "html", "cms"))

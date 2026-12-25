@@ -8,7 +8,7 @@ Rules and role: agents/technical_fixer.md."""
 import os, re, sys, json, time, html, datetime as dt
 from urllib.parse import urlparse, urljoin
 import requests
-from . import sb, llm
+from . import sb, llm, site_fixes as SF
 
 AGENT = "technical_fixer"
 UA = {"User-Agent": "Mozilla/5.0 (compatible; SEOAgentTechFixer/1.0)", "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"}
@@ -25,11 +25,16 @@ SPEC = {
  "schema_invalid": ("SAFE", "schema_repair"), "robots_no_sitemap": ("SAFE", "robots_sitemap_line"), "mixed_content": ("SAFE", "mixed_https"),
  "noindex": ("RISKY", "noindex_remove"), "canonical_other_domain": ("RISKY", "canonical_set"), "canonical_other_url": ("RISKY", "canonical_set"), "canonical_multiple": ("RISKY", "canonical_set"),
  "robots_blocks_all": ("RISKY", "robots_unblock"), "robots_blocks_assets": ("RISKY", "robots_unblock"),
+ # made by rules in site_fixes.py, never by Claude. SAFE = nothing a visitor reads changes; the rest has to be read first and is never approved automatically.
+ "social_missing": ("SAFE", "social_tags"), "schema_missing": ("SAFE", "schema_add"), "h1_missing": ("RISKY", "headings_fix"), "h1_multiple": ("RISKY", "headings_fix"), "heading_skip": ("RISKY", "headings_fix"),
+ "broken_link": ("RISKY", "link_fix"), "link_redirects": ("RISKY", "link_fix"), "orphan": ("RISKY", "link_add"), "duplicate_page": ("RISKY", "canonical_set"), "utility_page": ("RISKY", "noindex_add"),
 }
 # RISKY codes whose fix is a server / content decision (redirects, deletions, URL changes, sitemap, new files): the exact steps are shown, never applied by the agent.
-MANUAL = {"http_no_redirect", "host_variants", "https_down", "redirect_chain", "redirect_temp", "redirect_loop", "redirect_in_sitemap", "status_4xx", "status_5xx", "broken_link",
+MANUAL = {"http_no_redirect", "host_variants", "https_down", "redirect_chain", "redirect_temp", "redirect_loop", "redirect_in_sitemap", "status_4xx", "status_5xx",
           "robots_missing", "sitemap_missing", "sitemap_empty", "sitemap_other_host", "sitemap_too_big", "sitemap_blocked", "schema_review"}
 RULE_ONLY = {"viewport_add", "robots_sitemap_line", "mixed_https", "noindex_remove", "robots_unblock", "canonical_set"}   # fully decided by the page; Claude is optional for these
+BY_RULES = SF.UPGRADE | {c for c, (_, ft) in SPEC.items() if ft in SF.TYPES} | {"duplicate_page"}          # site_fixes.generate() makes these; without a clear answer the steps by hand are shown
+NEVER_AUTO = {"headings_fix", "link_fix", "link_add", "redirect_add", "noindex_add"}
 TEXT_TYPES = {"robots_sitemap_line", "robots_unblock"}
 COPY_TYPES = {"title_meta", "alt_text"}
 
@@ -51,7 +56,7 @@ def https(u): return re.sub(r"^http://", "https://", u or "", flags=re.I).split(
 
 def auto_ok(site, risk, confidence, fix_type):
     """The only place that decides auto-approval. RISKY, medical / reviewer sites, manual fixes and anything but High confidence never qualify."""
-    return risk == "SAFE" and fix_type != "manual" and bool(site.get("tech_auto_safe")) and not is_medical(site) and confidence == "High"
+    return risk == "SAFE" and fix_type != "manual" and fix_type not in NEVER_AUTO and bool(site.get("tech_auto_safe")) and not is_medical(site) and confidence == "High"
 
 
 # ---------- reading the live page ----------
@@ -159,6 +164,7 @@ def _need(cond, msg):
 def build_edit(fix_type, text, fix, host=""):
     """Returns (new_text, pairs). Raises RuntimeError with a plain message if the file does not look as expected (then nothing is written)."""
     after, before = fix.get("after") or "", fix.get("before") or ""
+    if fix_type in SF.TYPES: return SF.edit(fix_type, text, fix)
     if fix_type == "viewport_add":
         _need(not VIEWPORT_META.search(text), "a viewport tag is already in this file")
         _need("</head>" in text.lower(), "no </head> in this file"); add = after.strip() + "\n"; i = text.lower().rindex("</head>")
@@ -211,6 +217,7 @@ def build_edit(fix_type, text, fix, host=""):
 def verify_text(fix_type, fix, text, headers=None):
     """True when the fix is visible in the freshly fetched live text."""
     after = fix.get("after") or ""; headers = headers or {}
+    if fix_type in SF.TYPES: return SF.verify(fix_type, fix, text, fix.get("page_url") or fix.get("target_url") or "")
     if fix_type == "viewport_add": return bool(VIEWPORT_META.search(text))
     if fix_type == "canonical_set":
         tags = CANON.findall(text); want = _attr(after, "href")
@@ -357,14 +364,14 @@ def normalise(r, fix_type, ctx):
 def validate(fix, ctx, site):
     """List of problems; empty list = acceptable. This is what stops Claude from inventing, escalating or breaking a page."""
     ft, a, b, e = fix["fix_type"], fix["after"], fix["before"], []
-    host = ctx["host"]
+    host = ctx["host"]; own = ctx.get("canon_target") or ctx["url"]          # canon_target: only set by site_fixes for a page with the same text as another one
     if ft == "viewport_add":
         if not (VIEWPORT_META.fullmatch(a.strip()) and "width=device-width" in a): e.append("not a valid viewport tag")
     elif ft == "canonical_set":
         if not CANON.fullmatch(a.strip()): e.append("not a single canonical link tag")
         else:
             href = (_attr(a, "href") or "").strip()
-            if href.rstrip("/") != https(ctx["url"]).rstrip("/"): e.append("canonical must be the page's own https URL")
+            if href.rstrip("/") != https(own).rstrip("/"): e.append("canonical must be the page's own https URL")
     elif ft == "noindex_remove":
         if a.strip(): e.append("noindex fix must only remove the tag")
         if not (ROBOTS_META.fullmatch(b.strip()) and "noindex" in b.lower()): e.append("before is not a noindex robots tag")
@@ -410,9 +417,16 @@ def validate(fix, ctx, site):
     else: e.append("unknown fix type")
     return list(dict.fromkeys(e))
 
-def generate(issue, ctx, site, askf=None, fetcher=None):
+def generate(issue, ctx, site, askf=None, fetcher=None, env=None):
     """Claude first (when available), then validation, then the rule for the simple cases. Returns (fix | None, notes)."""
     code = issue["code"]; risk, ft = plan(code); notes = []
+    if code in BY_RULES:
+        env = env or SF.Env(site.get("id"), site)
+        try: f, notes = SF.generate(issue, ctx, site, env)
+        except Exception as e: return None, [f"no suggestion: {type(e).__name__}: {str(e)[:100]}"]
+        if not f: return None, notes
+        errs = SF.validate(f, ctx, site, env) if f["fix_type"] in SF.TYPES else validate(f, ctx, site)
+        return (None, ["rule fix rejected: " + "; ".join(errs)[:160]]) if errs else ({**f, "risk": risk, "code": code}, notes)
     cands = []
     if not (ft in RULE_ONLY and os.environ.get("FIXER_LLM_SIMPLE") == "0"):
         try:
@@ -460,7 +474,7 @@ def proposal_for(site_id, site, fix, ctx, post_id):
     if ft == "title_meta":
         old, new = json.loads(fix["before"]), json.loads(fix["after"]); base.update(old={"title": old["title"], "meta": old["meta"]}, new={"title": new["title"], "meta": new["meta"]})
     elif ft == "alt_text": base.update(old={}, new={"images": json.loads(fix["after"]), "basis": fix["rationale"]})
-    else: base.update(old={"before": fix["before"]}, new={"fix_type": ft, "target_url": fix["target_url"], "before": fix["before"], "after": fix["after"], "code": fix["code"], "risk": risk})
+    else: base.update(old={"before": fix["before"]}, new={"fix_type": ft, "target_url": fix["target_url"], "before": fix["before"], "after": fix["after"], "code": fix["code"], "risk": risk, **({"data": fix["data"]} if fix.get("data") is not None else {})})
     return base
 
 def _add_proposal(prop):
@@ -470,7 +484,7 @@ def _add_proposal(prop):
 
 def fix_rows(site_id, issues, fix, proposal, cost):
     st = proposal["status"] if proposal else "proposed"
-    return [{"issue_id": i.get("id"), "site_id": site_id, "url": fix["target_url"], "code": i["code"], "fix_type": fix["fix_type"], "risk": fix["risk"], "status": "approved" if st == "approved" else "proposed",
+    return [{"issue_id": i.get("id"), "site_id": site_id, "url": fix.get("issue_url") or fix["target_url"], "code": i["code"], "fix_type": fix["fix_type"], "risk": fix["risk"], "status": "approved" if st == "approved" else "proposed",
              "manual": fix["fix_type"] == "manual", "before": str(fix["before"])[:4000], "after": str(fix["after"])[:4000], "rationale": fix["rationale"][:1000], "confidence": fix["confidence"],
              "evidence": fix["evidence"][:1000], "source": fix["source"], "proposal_id": (proposal or {}).get("id"), "llm_usage_id": cost[0], "llm_cost_usd": cost[1]} for i in issues]
 
@@ -509,8 +523,9 @@ def select_issues(site_id):
 def can_apply(site, w, ft):
     """What this site's connector can write. WordPress needs plugin kind 'tech' (see PATCHES.md) for the tag-level fixes."""
     if ft in COPY_TYPES: return True
+    if ft == "redirect_add": return bool(hasattr(w, "redirects_ok") and w.redirects_ok())
     if getattr(w, "static", False): return True
-    return bool(site.get("tech_plugin_kind")) and ft not in TEXT_TYPES
+    return (hasattr(w, "tech_types") and ft in w.tech_types()) or (bool(site.get("tech_plugin_kind")) and ft not in TEXT_TYPES and ft not in SF.TYPES)
 
 def post_id_for(w, url):
     if getattr(w, "static", False):
@@ -520,8 +535,9 @@ def post_id_for(w, url):
 def _static_apply(w, p):
     """Edit one file through the FTP adapter's own load/backup/save, and record revert pairs so the normal rollback_mod undoes it."""
     import posixpath
+    from .static import new_id
     fx = {**p["new"]}; url = p["page"]; pid = w._reg(url); u, f, h, enc = w._load(pid)
-    new, pairs = build_edit(fx["fix_type"], h, fx, w.host); mid = int(time.time() * 1000)
+    new, pairs = build_edit(fx["fix_type"], h, fx, w.host); mid = new_id()
     w._save(f, new, enc, h.encode(enc, "replace"), mid); w._rem().write(posixpath.join(w.root, ".sab", f"{mid}.alt.json"), json.dumps(pairs).encode())
     return {"mod_id": mid}
 
@@ -530,17 +546,31 @@ def apply_tech_fix(site, w, p, fetcher=None, sleep=time.sleep):
     fx = p["new"]; ft = fx["fix_type"]
     if p.get("decided_by", "").startswith("auto:") and fx.get("risk") != "SAFE": raise RuntimeError("RISKY fix was auto-approved: refused")
     if not can_apply(site, w, ft): raise RuntimeError("this site's connector cannot write this fix type yet; do it by hand (see the fix text) or install plugin kind 'tech'")
-    r = _static_apply(w, p) if getattr(w, "static", False) else w.add_mod(p["post_id"], "tech", {**fx, "url": p["page"]})
+    static = getattr(w, "static", False); fx = {**fx, "page_url": p["page"]}
+    if ft == "redirect_add": r = w.add_redirect(fx["data"])
+    elif ft in ("schema_add", "link_add"):      # kinds both writers know since the first version
+        if static: w._reg(p["page"])
+        r = w.add_mod(p["post_id"], "schema" if ft == "schema_add" else "link", fx["data"])
+    else: r = _static_apply(w, p) if static else w.add_mod(p["post_id"], "tech", {**fx, "url": p["page"]})
     mid = r["mod_id"]
     if _live_ok(ft, fx, p["page"], fetcher, sleep): return True, mid
-    try: (w.rollback_mod(p["post_id"], mid))
+    try: undo(w, p, mid)
     except Exception as e: return False, f"change saved but not visible on the live page, and it could not be removed: {str(e)[:120]}"
     return False, "change was saved but did not show on the live page (cache, or the tag comes from a plugin). It was removed again."
+
+def undo(w, p, mid):
+    if (p.get("new") or {}).get("fix_type") == "redirect_add": return w.remove_redirect(mid)
+    if getattr(w, "static", False): w._reg(p["page"])
+    return w.rollback_mod(p["post_id"], mid)
 
 def _live_ok(ft, fx, url, fetcher=None, sleep=time.sleep, tries=None, wait=None):
     tries = tries or int(os.environ.get("FIXER_VERIFY_TRIES") or 3); wait = float(os.environ.get("FIXER_VERIFY_WAIT") or 5) if wait is None else wait
     for k in range(tries):
         try:
+            if ft == "redirect_add":
+                if SF.redirect_works(fx, url): return True
+                if k < tries - 1: sleep(wait)
+                continue
             r = (fetcher or fetch)(url)
             if getattr(r, "status_code", 200) == 200 and verify_text(ft, fx, r.text, getattr(r, "headers", None)): return True
         except requests.RequestException: pass
@@ -550,11 +580,12 @@ def _live_ok(ft, fx, url, fetcher=None, sleep=time.sleep, tries=None, wait=None)
 def _set_issue_fixed(fix_row):
     if fix_row.get("issue_id"): sb.update("tech_issues", {"id": fix_row["issue_id"]}, {"status": "fixed"})
 
-def apply_all(site_id, site, w, fetcher=None, sleep=time.sleep):
+def apply_all(site_id, site, w, fetcher=None, sleep=time.sleep, limit=None):
     """Apply approved proposals made by this agent. title_meta / alt_text reuse the repo's own apply path (reviewer gate and mod_visible included)."""
     from . import run as runmod
     row = (sb.select("sites", id=f"eq.{site_id}") or [{}])[0]; n = 0
-    for p in sb.select("proposals", site_id=f"eq.{site_id}", status="eq.approved", kind="in.(title_meta,alt_text,tech_fix)", source="in.(tech_fixer,onpage:tech_fixer)"):
+    for p in sb.select("proposals", site_id=f"eq.{site_id}", status="eq.approved", kind="in.(title_meta,alt_text,tech_fix)", source="in.(tech_fixer,onpage:tech_fixer)", order="id.asc"):
+        if limit is not None and n >= limit: print("more approved changes are applied in the next run"); break
         try:
             if p["kind"] == "tech_fix":
                 ok, m = apply_tech_fix(site, w, p, fetcher, sleep)
@@ -574,8 +605,7 @@ def apply_rollbacks(site_id, w):
     n = 0
     for p in sb.select("proposals", site_id=f"eq.{site_id}", status="eq.rollback_requested", kind="eq.tech_fix"):
         try:
-            if getattr(w, "static", False): w._reg(p["page"])
-            w.rollback_mod(p["post_id"], p["backup_id"]); sb.update("proposals", {"id": p["id"]}, {"status": "rolled_back"}); n += 1
+            undo(w, p, p["backup_id"]); sb.update("proposals", {"id": p["id"]}, {"status": "rolled_back"}); n += 1
             print("rolled back tech fix", p["id"], p["page"])
         except Exception as e: sb.update("proposals", {"id": p["id"]}, {"status": "failed", "reason": "rollback: " + str(e)[:250]}); print("ROLLBACK FAILED", p["id"], e)
     return n
@@ -598,7 +628,7 @@ def sync(site_id, fetcher=None, sleep=time.sleep):
         if st == "applied":
             if f["status"] != "applied": sb.update("tech_fixes", {"id": f["id"]}, {"status": "applied", "applied_at": p.get("applied_at") or now(), "backup_id": p.get("backup_id")})
             fx = _fix_payload(f, p)
-            if _live_ok(f["fix_type"], fx, f["url"], fetcher, sleep, tries=1 if f["status"] == "applied" else 3):
+            if _live_ok(f["fix_type"], fx, p.get("page") or f["url"], fetcher, sleep, tries=1 if f["status"] == "applied" else 3):
                 sb.update("tech_fixes", {"id": f["id"]}, {"status": "verified", "verified_at": now()}); _set_issue_fixed(f); done += 1
             else:
                 tries = int(f.get("verify_tries") or 0) + 1
@@ -607,7 +637,7 @@ def sync(site_id, fetcher=None, sleep=time.sleep):
 
 def _fix_payload(f, p):
     if f["fix_type"] in COPY_TYPES: return {"after": f.get("after"), "before": f.get("before"), "new": p.get("new") or {}}
-    return {**(p.get("new") or {}), "after": (p.get("new") or {}).get("after", f.get("after")), "before": (p.get("new") or {}).get("before", f.get("before"))}
+    return {**(p.get("new") or {}), "page_url": p.get("page") or f.get("url"), "after": (p.get("new") or {}).get("after", f.get("after")), "before": (p.get("new") or {}).get("before", f.get("before"))}
 
 def _reopen(f):
     if f.get("issue_id"): sb.update("tech_issues", {"id": f["issue_id"], "status": "fixed"}, {"status": "open"})
@@ -620,12 +650,25 @@ def fixer_max(n=None):
 
 def build(site_id, site, issues, w, limit, fetcher=None, askf=None, dry=False):
     """Make up to `limit` fixes from open issues. Returns (list of (fix, proposal | None, issues, (llm_usage_id, cost)), notes)."""
-    out, notes, used, groups = [], [], 0, {}
+    out, notes, used, groups = [], [], 0, {}; env = SF.Env(site_id, site, w); tried = byhand = 0
     for i in issues:
         ft = plan(i["code"])[1]; groups.setdefault((i["url"], "title_meta" if ft == "title_meta" else i["code"]), []).append(i)
     for grp in groups.values():
         if used >= limit: break
         i0 = grp[0]; risk, ft = plan(i0["code"])
+        if i0["code"] in BY_RULES:      # these read other pages too, so there is a limit on looking as well; the rest comes in the next run
+            if tried >= 4 * limit or byhand >= 3 * limit: continue
+            tried += 1; ctx = None; dead = i0["code"] in SF.UPGRADE
+            try: ctx = None if dead else page_ctx(i0["url"], fetcher); fix, n = generate({**i0, "detail": "; ".join(str(g.get("detail") or "") for g in grp)}, ctx, site, askf, fetcher, env)
+            except Exception as e: notes.append(f"{i0['url']}: cannot read page ({str(e)[:60]})"); continue
+            notes += [f"{i0['url']} {i0['code']}: {x}" for x in n]; pid = None
+            if fix and can_apply(site, w, fix["fix_type"]):
+                try: pid = None if dry or fix["fix_type"] == "redirect_add" else post_id_for(w, fix["target_url"])
+                except Exception as e: notes.append(f"{fix['target_url']}: no post id ({str(e)[:60]})")
+                if dry or pid is not None or fix["fix_type"] == "redirect_add": used += 1; out.append((fix, proposal_for(site_id, site, fix, ctx, pid), grp, (None, None))); continue
+            if fix: byhand += 1; out.append(({**manual_fix(i0), "before": fix["before"], "after": fix["after"], "rationale": fix["rationale"][:400] + " (This website needs it done by hand.)"}, None, grp, (None, None)))
+            elif i0["code"] in SF.MANUAL_IF_NONE: byhand += 1; out.append((manual_fix(i0), None, grp, (None, None)))
+            continue
         if ft == "manual": out.append((manual_fix(i0), None, grp, (None, None))); continue
         mark = usage_mark()
         try: ctx = page_ctx(i0["url"], fetcher)
@@ -652,17 +695,10 @@ def _only_issue_fields(fix, codes):
     if not codes & {"meta_missing", "meta_long"}: new["meta"] = old["meta"]
     return {**fix, "after": json.dumps(new, ensure_ascii=False)}
 
-def run(site_id, maxn=None, dry=False, fetcher=None, askf=None, client=None, sleep=time.sleep):
-    from . import run as runmod
-    cfg = runmod.sites()[site_id]; row = (sb.select("sites", id=f"eq.{site_id}") or [{}])[0]; site = {**cfg, **{k: v for k, v in row.items() if v not in (None, [], "")}}; site["id"] = site_id
-    if site.get("mode") == "paused": return print("site paused from dashboard")
-    w = client
-    if w is None:
-        from . import wp; w = wp.client(site)
-    if not dry:
-        apply_rollbacks(site_id, w); sync(site_id, fetcher, sleep)
+def propose(site_id, site, w, limit, fetcher=None, askf=None, dry=False):
+    """Turn open issues into suggestions (proposals + tech_fixes) or steps by hand. Changes nothing on the website. Returns what build() made."""
     issues = select_issues(site_id)
-    made, notes = build(site_id, site, issues, w, fixer_max(maxn), fetcher, askf, dry)
+    made, notes = build(site_id, site, issues, w, limit, fetcher, askf, dry)
     for n in notes[:40]: print(" -", n)
     nprop = nauto = nman = 0
     for fix, prop, grp, cost in made:
@@ -672,9 +708,21 @@ def run(site_id, maxn=None, dry=False, fetcher=None, askf=None, client=None, sle
         if prop: ins = _add_proposal(prop); nprop += 1; nauto += prop["status"] == "approved"
         else: nman += 1
         sb.insert("tech_fixes", fix_rows(site_id, grp, fix, ins, cost))
+    print(f"{site_id}: open issues with a fix path: {len(issues)} | proposals: {nprop} (auto-approved {nauto}) | manual instructions: {nman}")
+    return made
+
+def run(site_id, maxn=None, dry=False, fetcher=None, askf=None, client=None, sleep=time.sleep):
+    from . import run as runmod
+    cfg = runmod.sites()[site_id]; row = (sb.select("sites", id=f"eq.{site_id}") or [{}])[0]; site = {**cfg, **{k: v for k, v in row.items() if v not in (None, [], "")}}; site["id"] = site_id
+    if site.get("mode") == "paused": return print("site paused from dashboard")
+    w = client
+    if w is None:
+        from . import wp; w = wp.client(site)
+    if not dry:
+        apply_rollbacks(site_id, w); sync(site_id, fetcher, sleep)
+    propose(site_id, site, w, fixer_max(maxn), fetcher, askf, dry)
     if not dry:
         apply_all(site_id, site, w, fetcher, sleep); sync(site_id, fetcher, sleep)
-    print(f"{site_id}: open issues with a fix path: {len(issues)} | proposals: {nprop} (auto-approved {nauto}) | manual instructions: {nman}")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 from . import sb
 from . import failure_reasons as FR
 from . import draft_gates, plan_status
+from .extras import language, foreign_problems
+from .humanize import count_words
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 UTC = dt.timezone.utc
@@ -89,12 +91,12 @@ def being_published(row, t):
 # ---------- quality gates ----------
 def text_gates(site, p, content):
     """The gates that look only at the text. content.write_one runs them on every new draft too, so a post the owner can approve is a post that can go live."""
-    medical = site.get("profile") == "medical"; g = {}
-    html = p.get("html") or ""; words = len(content.plain(html).split()); tgt = p.get("target_words")
+    medical = site.get("profile") == "medical"; g = {}; foreign = language(p)
+    html = p.get("html") or ""; words = count_words(content.plain(html)); tgt = p.get("target_words")
     lo, hi = (int(tgt * 0.85), int(tgt * 1.2)) if tgt else (300, 10 ** 6)
     g["word_count"] = {"ok": lo <= words <= hi, "detail": f"{words} words, allowed {lo} to {hi if tgt else 'any'}"}
-    gr = content.grade(html); g["readability"] = {"ok": gr <= content.TARGET_GRADE, "detail": f"grade {gr}, max {content.TARGET_GRADE}"}
-    probs = content.lint(html, site.get("banned_terms") or [], medical)
+    gr = 0 if foreign else content.grade(html); g["readability"] = {"ok": gr <= content.TARGET_GRADE, "detail": f"grade {gr}, max {content.TARGET_GRADE}"}
+    probs = content.lint(html, site.get("banned_terms") or [], medical, **({"foreign": True} if foreign else {}))
     g["humanizer_lint"] = {"ok": not probs, "detail": "; ".join(probs) or "clean"}
     text = " ".join([p.get("title") or "", p.get("meta_title") or "", p.get("meta_description") or "", content.plain(html)]).lower(); bad = []
     for n in site.get("competitor_names") or []:
@@ -113,7 +115,8 @@ def gates_for(site, p, content):
     if not g["reviewer"]["ok"]: pass   # nobody has read and approved it yet: the safety checks run once that is done, before anything goes live
     else:
       try:   # same checks the draft went through, plus the competitor domains from uploads (competitors, claims, links; length and disclaimer gates were applied when the draft was made)
-        dg = draft_gates.check_post(site, p); keep = {k: v for k, v in dg["gates"].items() if k in ("competitors", "claims", "links")}
+        dg = draft_gates.check_post(site, p); keep = {k: v for k, v in dg["gates"].items() if k in ("competitors", "claims", "links") + (("disclaimer",) if p.get("edited_at") else ())}      # an edit can also take the medical sentence out
+        if language(p) and p.get("edited_at"): bad = foreign_problems(site, p); keep["language"] = {"ok": not bad, "detail": " ".join(bad)}      # changed after its check
         g["draft_quality"] = {"ok": all(v["ok"] for v in keep.values()), "detail": " ".join(v["detail"] for v in keep.values() if not v["ok"]) or "clean"}
       except Exception as e: g["draft_quality"] = {"ok": False, "detail": "The quality check could not run (" + str(e)[:80] + ")."}
     return g
@@ -215,12 +218,12 @@ def task(site, url, kind, title, detail, evidence, conf="Medium", assignee="stra
 def after_publish(site, row, p, url, t, get=fetch, pid_of=lambda u: None):
     """Links, sitemap, indexing task. Each part fails on its own; the publish_log row already exists."""
     upd = {}; notes = []
-    try: upd["links"] = link_proposals(site, p, url, pid_of)
+    try: upd["links"] = {"existing_internal_links_out": len(internal_links(p.get("html"), url)), "proposals_in": 0, "proposals_out": 0} if site.get("type") == "cms" else link_proposals(site, p, url, pid_of)      # older pages on a hosted platform cannot be changed from here
     except Exception as e: notes.append("links failed: " + str(e)[:100])
     base = (site.get("wp_base") or "https://" + site["domain"]).rstrip("/")
     try:
         sm = sitemap_lists(base, url, get); sm["checked_at"] = t.isoformat(); upd["sitemap"] = sm
-        if sm["listed"] is not True:
+        if sm["listed"] is not True and site.get("type") != "cms":      # a hosted platform makes its own sitemap, often hours later
             task(site, url, "sitemap_missing", "New post is not in the sitemap" if sm["listed"] is False else "No readable sitemap found", "Check the SEO plugin / sitemap.xml so the new URL appears. Then request indexing.", sm, "Medium")
     except Exception as e: notes.append("sitemap check failed: " + str(e)[:100])
     try: from . import gsc; sub = getattr(gsc, "submit_sitemap", None)
@@ -351,7 +354,7 @@ def check_index(site, t, get=fetch, inspect=gsc_inspect):
         except Exception: pass
         sb.update("publish_log", {"id": r["id"]}, upd); print("index check", due, r["url"], "->", status)
         if status == "blocked" or (status == "not_indexed" and age >= 7):
-            task(site, r["url"], "blocked" if status == "blocked" else "not_indexed", f"Not indexed after {age} days" if status != "blocked" else "Published page is blocked (error or noindex)",
+            task(site, r["url"], "blocked" if status == "blocked" else "not_indexed", f"Not indexed after {age} days" if status != "blocked" else "The address of this post does not open" if site.get("type") == "cms" and not pub.get("noindex") else "Published page is blocked (error or noindex)",
                  advice(site, r["url"], status, ev), ev, "High" if gv or status == "blocked" else "Medium")
         elif status == "DATA NOT AVAILABLE" and age >= 7:
             task(site, r["url"], "manual_index_check", "Check indexing by hand (GSC data not available)", advice(site, r["url"], status, ev), ev, "Low", "owner")
@@ -385,4 +388,4 @@ def run_site(site_id, t=None, get=fetch, inspect=gsc_inspect):
 if __name__ == "__main__":
     from . import run as _r
     from . import publisher as _p      # the imported copy, so its tasks are stored under 'publisher' and not '__main__'
-    _r.each(sys.argv[1], _p.run_site, kinds=("wordpress", "static", "html"))
+    _r.each(sys.argv[1], _p.run_site, kinds=("wordpress", "static", "html", "cms"))

@@ -16,12 +16,13 @@ CLI (value is read from stdin / a hidden prompt, never from argv, so it does not
   python -m seo_agent.vault status [SITE]                -> which secrets are saved (never values)
   python -m seo_agent.vault rotate                       -> re-encrypt every row from SEO_VAULT_KEY_OLD to SEO_VAULT_KEY
 """
-import os, sys, json, base64, binascii, getpass
+import os, re, sys, json, base64, binascii, getpass
 from datetime import datetime, timezone
 
-KINDS = ("wp_user", "wp_app_password", "ftp_host", "ftp_user", "ftp_password")
+KINDS = ("wp_user", "wp_app_password", "ftp_host", "ftp_user", "ftp_password", "cms_key", "cms_secret", "citestream_key", "gmb_key")      # same list as dash/lib/vault.ts
 # GitHub-secret style name suffix -> vault kind (what wp.secret() / static.Static ask for)
-SUFFIX = {"_WP_USER": "wp_user", "_WP_APP_PASSWORD": "wp_app_password", "_FTP_HOST": "ftp_host", "_FTP_USER": "ftp_user", "_FTP_PASSWORD": "ftp_password"}
+SUFFIX = {"_WP_USER": "wp_user", "_WP_APP_PASSWORD": "wp_app_password", "_FTP_HOST": "ftp_host", "_FTP_USER": "ftp_user", "_FTP_PASSWORD": "ftp_password",
+          "_CMS_KEY": "cms_key", "_CMS_SECRET": "cms_secret", "_CITESTREAM_KEY": "citestream_key", "_GMB_KEY": "gmb_key"}
 PREFIX = "v1."
 MAX_PLAINTEXT = 4096
 
@@ -128,6 +129,15 @@ def from_vault(name):
     if val and os.environ.get("GITHUB_ACTIONS") == "true": print(f"::add-mask::{val}")   # runner hides it from every later log line (GitHub only masks secrets it knows about)
     _cache[name] = val
     return val
+
+
+def tested_address(name):
+    """The address this saved key was tested with, or None. The dashboard writes it at the end of last_test_msg (dash/lib/toolStore.ts), a column that only the server can write."""
+    from . import sb
+    prefix, kind = _split(name); site = _site_for_prefix(prefix) if kind else None
+    rows = sb.select("site_credentials", select="last_test_msg", site_id=f"eq.{site}", kind=f"eq.{kind}", limit=1) if site else []
+    m = re.search(r" Checked with (\S+)$", str(rows[0].get("last_test_msg") or "")) if rows else None
+    return m.group(1) if m else None
 
 
 def clear_cache(): _cache.clear()

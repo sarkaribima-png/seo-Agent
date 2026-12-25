@@ -88,19 +88,35 @@ def check_gsc():
 NEEDED = {"wordpress": ("wp_user", "wp_app_password"), "html": ("ftp_host", "ftp_user", "ftp_password"), "php": ("ftp_host", "ftp_user", "ftp_password")}
 
 
+CMS_NEEDED = {"shopify": ("cms_key", "cms_secret"), "ghost": ("cms_key",), "webflow": ("cms_key",), "webhook": ("cms_secret",)}
+
+
+def _needed(s, typ, key_of=None):
+    """Which logins this website needs. Shopify needs one or two: a ready access key works alone, a Client ID needs its partner."""
+    if typ != "cms": return NEEDED.get(typ) or NEEDED["html"]
+    c = s.get("cms") or {}
+    try: c = json.loads(c) if isinstance(c, str) else c
+    except ValueError: c = {}
+    need = CMS_NEEDED.get(c.get("platform"), ("cms_key",))
+    if c.get("platform") == "shopify":
+        from .cms import SHOPIFY_TOKEN
+        if SHOPIFY_TOKEN.match((key_of or vault.from_vault)(f"{(s.get('secrets_prefix') or s['id'].upper()).upper()}_CMS_KEY") or ""): need = ("cms_key",)
+    return need
+
+
 def _vault_kinds(site_id, status=None):
     try: rows = (status or vault.status)(site_id)
     except Exception: return None
     return {r["kind"] for r in rows}
 
 
-def check_site_logins(sites, vault_status=None, secret=None):
+def check_site_logins(sites, vault_status=None, secret=None, key_of=None):
     """Per active site: are all the logins this kind of website needs saved (in the vault, or the older separate saved logins)?"""
     out = []; secret = secret or _env
     for s in sites:
         if s.get("active") is False or s.get("mode") == "paused": continue
         sid = s["id"]; dom = s.get("domain") or sid; typ = "wordpress" if s.get("type") == "wordpress" else ("html" if s.get("type") in (None, "static", "html") else s.get("type"))
-        need = NEEDED.get(typ) or NEEDED["html"]; title = f"Saved logins for {dom}"
+        need = _needed(s, typ, key_of); title = f"Saved logins for {dom}"
         have = _vault_kinds(sid, vault_status)
         if have is None:
             out.append(_row("site_logins", WARN, title, "We could not read which logins are saved.", "The agent may not be able to work on this site.", "Ask your web helper to check the latest database update was applied.", site_id=sid, tech="site_credentials unreadable")); continue
@@ -124,8 +140,10 @@ def run_all(get=_http_get, select=sb.select, vault_status=None, now=None):
     for f in (lambda: check_database(select), lambda: check_claude_key(get), lambda: check_claude_recent(now, select), check_vault_key, check_gsc):
         try: rows += f()
         except Exception as e: rows.append(_row("selfcheck_internal", WARN, "System check", "One check could not run.", "", "Run the check again.", tech=type(e).__name__))
-    try: sites = select("sites", select="id,domain,type,mode,active,secrets_prefix")
-    except Exception: sites = []
+    try: sites = select("sites", select="id,domain,type,mode,active,secrets_prefix,cms")
+    except Exception:
+        try: sites = select("sites", select="id,domain,type,mode,active,secrets_prefix")      # the database update for hosted platforms is not there yet
+        except Exception: sites = []
     rows += check_site_logins(sites, vault_status)
     return rows
 

@@ -60,6 +60,12 @@ CAT = {
  "js_thin": ("Medium", "Almost no text in raw HTML (possible JavaScript rendering problem)", "If content only appears after JavaScript, Google may index it late or not at all.", "High"),
  "orphan": ("Medium", "Orphan page (in sitemap, no internal link points to it)", "Pages without internal links get less crawling and less ranking power.", "Low"),
  "broken_link": ("High", "Internal link points to a broken page", "Users and Google hit a dead end.", "Low"),
+ "link_redirects": ("Low", "Internal link goes over an old address", "Every detour makes the page slower to reach and wastes crawling.", "Low"),
+ "heading_skip": ("Low", "Heading levels are skipped", "Screen readers and search engines use the headings as the outline of the page.", "Low"),
+ "social_missing": ("Low", "No preview for social media", "Shared links show no proper title, text or picture on WhatsApp, Facebook and LinkedIn.", "Low"),
+ "schema_missing": ("Low", "No structured data on the page", "Structured data tells Google in its own format what the page is about.", "Low"),
+ "duplicate_page": ("Medium", "Two pages with the same text", "Google shows only one of them and may pick the wrong one.", "Low"),
+ "utility_page": ("Low", "Test, thank-you or archive page in the sitemap", "Pages without content for searchers take attention from the pages that matter.", "Low"),
  "cwv_lcp": ("High", "Slow Largest Contentful Paint (LCP)", "Slow loading hurts user experience and is a Google page experience signal.", "High"),
  "cwv_cls": ("Medium", "Layout shifts while loading (CLS)", "Content jumping around hurts user experience.", "Medium"),
  "cwv_inp": ("Medium", "Slow interaction response (INP)", "Slow taps/clicks hurt user experience.", "High"),
@@ -111,6 +117,12 @@ def F(code, url, site):
      "js_thin": "Check the page with Search Console > URL Inspection > View crawled page. If content is missing, render it on the server (SSR/static HTML).",
      "orphan": "Add at least one contextual link to this page from a relevant page (needs approval; the Content agent can propose the anchor).",
      "broken_link": "Update the link to a working URL or remove it.",
+     "link_redirects": "Point the link straight to the final address.",
+     "heading_skip": "Use the levels in order: H1, then H2 for each part, then H3 inside a part.",
+     "social_missing": "Add og:title, og:description, og:image, og:url, og:type and twitter:card in <head>, with the page's own title, description and picture.",
+     "schema_missing": "Add JSON-LD that describes what is visible on the page (for example Article or BreadcrumbList).",
+     "duplicate_page": "Keep one page as the original and let the canonical of the other page point to it, or give both pages their own text.",
+     "utility_page": "If nobody needs to find this page through Google, add <meta name=\"robots\" content=\"noindex,follow\"> and take it out of the sitemap.",
      "cwv_lcp": "Compress/resize the hero image (WebP, width/height set), preload it, enable caching and a CDN, defer non-critical JS.",
      "cwv_cls": "Set width and height on images and embeds; reserve space for banners/popups; avoid inserting content above existing content.",
      "cwv_inp": "Reduce/defer third-party scripts and heavy JS; break up long tasks.",
@@ -263,6 +275,11 @@ def analyze(url, hops, r, loop, err, site, base):
     h1 = soup.find_all("h1")
     if not h1: out.append(issue("h1_missing", url, "0 <h1> in raw HTML", site))
     elif len(h1) > 1: out.append(issue("h1_multiple", url, f"{len(h1)} <h1>", site))
+    from . import site_fixes as SF
+    if len(h1) == 1 and (sk := SF.skipped(SF.headings(r.text))): out.append(issue("heading_skip", url, "; ".join(f"H{x['level']} “{x['shown'][:50]}” should be {n.upper()}" for x, n in sk[:4]), site))
+    if t and (ms := SF.missing_social(r.text)) and not rec["noindex"]: out.append(issue("social_missing", url, "missing: " + ", ".join(ms), site))
+    if not rec["noindex"] and not soup.find("script", type="application/ld+json") and not soup.find(attrs={"itemtype": True}): out.append(issue("schema_missing", url, "no JSON-LD and no microdata", site))
+    if not rec["noindex"] and SF.UTILITY.search(urlparse(final).path): out.append(issue("utility_page", url, "the address looks like a page that is not meant for searchers", site))
     if not soup.find("meta", attrs={"name": re.compile(r"^viewport$", re.I)}): out.append(issue("viewport_missing", url, "no viewport meta", site))
     if urlparse(final).scheme == "https":
         bad = [x.get(a) for tag, a in (("script", "src"), ("img", "src"), ("iframe", "src")) for x in soup.find_all(tag) if (x.get(a) or "").startswith("http://")]
@@ -283,6 +300,8 @@ def analyze(url, hops, r, loop, err, site, base):
     body = BeautifulSoup(r.text, "html.parser")
     for tg in body(["script", "style", "noscript"]): tg.decompose()
     words = len(re.sub(r"\s+", " ", body.get_text(" ")).split())
+    for tg in body(["nav", "header", "footer", "aside", "form"]): tg.decompose()
+    w = re.sub(r"\s+", " ", body.get_text(" ")).lower().split(); rec["shingles"] = {hash(" ".join(w[i:i + 8])) for i in range(len(w) - 7)} if len(w) >= 150 else set()
     if words < 60 and (soup.find(id=re.compile(r"^(root|__next|app|__nuxt)$")) or len(soup.find_all("script")) >= 5):
         out.append(issue("js_thin", url, f"only {words} words in raw HTML, {len(soup.find_all('script'))} script tags", site))
     for a in soup.find_all("a", href=True):
@@ -293,7 +312,8 @@ def analyze(url, hops, r, loop, err, site, base):
     return out, rec
 
 
-def cross_checks(recs, urls, full, site):
+def cross_checks(recs, urls, full, site, extra=()):
+    """extra: linked addresses outside the sitemap (only their status is known)."""
     out = []
     for key, code in (("title", "title_duplicate"), ("meta", "meta_duplicate")):
         g = defaultdict(list)
@@ -302,13 +322,21 @@ def cross_checks(recs, urls, full, site):
         for k, us in g.items():
             if len(us) > 1:
                 for u in us: out.append(issue(code, u, f"same {key} on {len(us)} pages: “{k[:80]}”; also {[x for x in us if x != u][0]}", site))
-    status = {norm(r["url"]): r for r in recs}; status.update({norm(r["final"]): r for r in recs})
+    status = {norm(r["url"]): r for r in [*extra, *recs]}; status.update({norm(r["final"]): r for r in recs})
     seen = set()
     for r in recs:
-        for l in r["links"]:
+        for l in sorted(r["links"]):
             t = status.get(norm(l))
             if t and t["status"] and (t["status"] >= 400) and (r["url"], l) not in seen:
                 seen.add((r["url"], l)); out.append(issue("broken_link", r["url"], f"links to {l} which returns {t['status']}", site))
+            elif t and t["status"] == 200 and norm(t["final"]) != norm(l) and norm(l) == norm(t["url"]) and (r["url"], l) not in seen:
+                seen.add((r["url"], l)); out.append(issue("link_redirects", r["url"], f"links to {l} which goes on to {t['final']}", site))
+    pages = [r for r in recs if r["status"] == 200 and not r.get("noindex") and len(r.get("shingles") or ()) >= 100 and urlparse(r["final"]).path.strip("/") and norm(r["final"]) == norm(r["url"]) and norm(r.get("canonical_abs", r["final"])) == norm(r["final"])]; dup = set()
+    for i, a in enumerate(pages):
+        for b in pages[i + 1:]:
+            if a["url"] in dup or b["url"] in dup or min(len(a["shingles"]), len(b["shingles"])) < .9 * max(len(a["shingles"]), len(b["shingles"])): continue
+            if len(a["shingles"] & b["shingles"]) < .95 * len(a["shingles"] | b["shingles"]): continue
+            keep, copy = sorted((a, b), key=lambda x: (len(urlparse(x["url"]).path), x["url"])); dup.add(copy["url"]); out.append(issue("duplicate_page", copy["url"], f"same text as {keep['url']}", site))
     if full:   # orphan check is only valid when every sitemap URL was crawled
         inbound = defaultdict(set)
         for r in recs:
@@ -364,7 +392,15 @@ def audit_site(base, site, max_pages=None, psi_key=None):
     with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, sample))
     recs = []
     for o, rec in res: issues += o; recs.append(rec)
-    issues += cross_checks(recs, urls, full, site)
+    # links to addresses that are not in the sitemap: the ones used most are tried once
+    known, count = {norm(x) for r in recs for x in (r["url"], r["final"])}, defaultdict(int)
+    for r in recs:
+        for l in r["links"]:
+            if norm(l) not in known and not re.search(r"\?|/wp-(admin|login|json)|/feed/?$", l) and (not rp or rp.can_fetch("Googlebot", l)): count[l] += 1
+    def probe(u):
+        hops, r, loop, err = follow(u); return {"url": u, "status": hops[-1][1] if hops and not loop else 0, "final": hops[-1][0] if hops else u, "links": set()}
+    with ThreadPoolExecutor(6) as ex: extra = [x for x in ex.map(probe, sorted(count, key=lambda l: (-count[l], l))[:int(os.environ.get("TECH_LINK_CHECKS", "80"))]) if x["status"] in (404, 410) or (x["status"] == 200 and bare(urlparse(x["final"]).netloc) == bare(urlparse(base).netloc))]
+    issues += cross_checks(recs, urls, full, site, extra)
     notes.append(f"pages crawled: {len(sample)} of {len(urls)} in sitemap")
     if psi_key:
         for u in sample[:int(os.environ.get("TECH_PSI_PAGES", "3"))]:

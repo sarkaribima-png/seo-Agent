@@ -5,7 +5,7 @@
 Rules (see CONTRACT): numbers come only from the database, missing data is written as DATA NOT AVAILABLE, never guessed.
 No competitor names, ranking or guarantee words in titles or in the 'why' text. Which phrases are good enough is decided in topics.py: when unsure, a phrase is left out.
 Approving only creates an idea; nothing is published without a person approving the post."""
-import re, sys, json, math, argparse, datetime as dt
+import re, sys, json, math, argparse, unicodedata, datetime as dt
 from collections import defaultdict
 from urllib.parse import urlparse
 from . import sb
@@ -54,7 +54,11 @@ def _now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 
 # ---------- text helpers ----------
 def norm(text):
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (text or "").lower())).strip()
+    """Lower case words only, for comparing phrases. Letters, digits and vowel signs of every script count (an English phrase gives what it always gave)."""
+    t = (text or "").lower()
+    if not t.isascii(): t = "".join(c if unicodedata.category(c)[0] in "LM" or unicodedata.category(c) == "Nd" else " " for c in re.sub("[\u200b-\u200d\u2060\ufeff]", "", unicodedata.normalize("NFC", t)))
+    else: t = re.sub(r"[^a-z0-9]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 PRICE_WORDS = {"price", "pricing", "fee", "charge", "rate"}      # "cost" and "price" searches are one topic: two posts on them would compete
 def tokens(text):
@@ -629,7 +633,7 @@ def main(argv=None):
     if a.skip: skip(a.skip, a.reason); print("skipped"); return 0
     if a.site == "all":
         from . import run as _r
-        _r.each("all", lambda s: generate(s, a.weeks, use_llm=not a.no_ai, save=not a.preview), kinds=("wordpress", "static", "html")); return 0
+        _r.each("all", lambda s: generate(s, a.weeks, use_llm=not a.no_ai, save=not a.preview), kinds=("wordpress", "static", "html", "cms")); return 0
     res = generate(a.site, a.weeks, use_llm=not a.no_ai, save=not a.preview)
     print(json.dumps(res, indent=2, default=str)) if a.json else show(res)
     return 0

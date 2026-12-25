@@ -107,7 +107,10 @@ TRANS = re.compile(r"\b(book|booking|appointment|consultation|contact|phone|numb
 COMM = re.compile(r"\b(cost|price|charges|fees|best|top|review|reviews|compare|comparison|affordable|cheap|surgeon|doctor|clinic|hospital|specialist|centre|center|package|emi|insurance)\b|\bsurgery in\b|\btreatment in\b")
 
 
-def tokens(s): return [t for t in re.findall(r"[a-z0-9]+", s.lower()) if t not in STOP]
+def _words(s):
+    from .planner import norm      # every script, not only a-z
+    return norm(s).split()
+def tokens(s): return [t for t in (re.findall(r"[a-z0-9]+", s.lower()) if s.isascii() else _words(s)) if t not in STOP]
 def tset(s): return frozenset(tokens(s))
 def similar(a, b, th=0.8):
     a, b = tset(a), tset(b)
@@ -288,4 +291,4 @@ def run(site_id):
 
 if __name__ == "__main__":
     from . import run as _r
-    _r.each(sys.argv[1], run, kinds=("wordpress", "static", "html"))
+    _r.each(sys.argv[1], run, kinds=("wordpress", "static", "html", "cms"))
